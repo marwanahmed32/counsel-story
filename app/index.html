@@ -403,7 +403,64 @@ function initSubscriberDb() {}
 // ═══════════════════════════════════════════════════════════
 
 // قراءة (GET) عبر JSONP
+// 🔐 توكن الجلسة: كل طلب بيانات بيتبعت بالتوكن، والرقم بيتشال (السيرفر بيحدد الهوية من التوكن)
+const PUBLIC_ACTIONS = ['login','googleAuth','completeGoogleRegistration','register'];
+function withAuth(params) {
+  const p = { ...params };
+  if (!PUBLIC_ACTIONS.includes(p.action)) {
+    p.token = (store.profile && store.profile.token) || '';
+    delete p.phone;
+  }
+  return p;
+}
+
+// تسجيل دخول صامت لو التوكن ناقص/منتهي (للحسابات اللي كلمة سرها محفوظة محليًا)
+let _refreshing = null;
+function refreshSession() {
+  if (_refreshing) return _refreshing;
+  _refreshing = (async () => {
+    try {
+      const pr = store.profile;
+      if (!pr || !pr.phone || !pr.password) return false;
+      const d = await _jsonpGetRaw({ action:'login', phone: pr.phone, password: pr.password, t: Date.now() }, 20000);
+      if (d && d.success && d.token) { store.profile.token = d.token; save(); return true; }
+    } catch(e) {}
+    return false;
+  })().finally(() => { _refreshing = null; });
+  return _refreshing;
+}
+
+let _reloginShown = false;
+function forceRelogin() {
+  if (_reloginShown) return;
+  _reloginShown = true;
+  alert('انتهت جلستك. سجّل الدخول من جديد.');
+  store.profile = null;
+  store.subscription = null;
+  save();
+  try { sessionStorage.setItem('qd_show_login_next', '1'); } catch(e) {}
+  location.reload();
+}
+
 async function jsonpGet(params, timeoutMs = 15000) {
+  let data = await _jsonpGetRaw(withAuth(params), timeoutMs);
+  if (data && data.authError) {
+    if (await refreshSession()) data = await _jsonpGetRaw(withAuth(params), timeoutMs);
+    else forceRelogin();
+  }
+  return data;
+}
+
+async function postForm(payload, timeoutMs = 20000) {
+  let r = await _postFormRaw(withAuth(payload), timeoutMs);
+  if (r.ok && r.data && r.data.authError) {
+    if (await refreshSession()) r = await _postFormRaw(withAuth(payload), timeoutMs);
+    else forceRelogin();
+  }
+  return r;
+}
+
+async function _jsonpGetRaw(params, timeoutMs = 15000) {
   const qsPlain = new URLSearchParams(params).toString();
   const plainUrl = `${APPS_SCRIPT_URL}?${qsPlain}`;
 
@@ -431,7 +488,7 @@ async function jsonpGet(params, timeoutMs = 15000) {
 }
 
 // كتابة (POST) عبر فورم مخفي جوه iframe + استقبال الرد بـ postMessage
-function postForm(payload, timeoutMs = 20000) {
+function _postFormRaw(payload, timeoutMs = 20000) {
   return new Promise((resolve) => {
     const reqId = 'qd_' + Date.now() + '_' + Math.random().toString(36).slice(2);
     const iframe = document.createElement('iframe');
@@ -492,6 +549,7 @@ async function registerSubscriber() {
   }
 
   if (data.success) {
+    if (data.token) store.profile.token = data.token;
     store.profile._registered = true;
     save();
     return;
@@ -632,15 +690,8 @@ async function syncSubscriberRecord() {
 
   // نجرب fetch العادي الأول (أسرع وأموثق)، ولو فشل نجرب JSONP
   let data = null;
-  const url = `${APPS_SCRIPT_URL}?phone=${encodeURIComponent(store.profile.phone)}&t=${Date.now()}`;
-  try {
-    const res = await fetch(url, { cache: 'no-store' });
-    data = await res.json();
-  } catch(fetchErr) {
-    // fetch اتحجب (CORS على بعض الشبكات) — جرّب JSONP
-    try { data = await jsonpGet({ phone: store.profile.phone, t: Date.now() }); }
-    catch(jsonpErr) { console.warn('sync error:', jsonpErr); return; }
-  }
+  try { data = await jsonpGet({ t: Date.now() }); } // jsonpGet بيجرب fetch الأول وبعدين JSONP، وبيضيف التوكن
+  catch(err) { console.warn('sync error:', err); return; }
 
   if (!data) return;
 
@@ -651,10 +702,9 @@ async function syncSubscriberRecord() {
     await new Promise(r => setTimeout(r, 1500));
     let confirm2 = null;
     try {
-      const res2 = await fetch(url, { cache: 'no-store' });
-      confirm2 = await res2.json();
+      confirm2 = await jsonpGet({ t: Date.now() });
     } catch(e) {
-      try { confirm2 = await jsonpGet({ phone: store.profile.phone, t: Date.now() }); }
+      try { confirm2 = await jsonpGet({ t: Date.now() }); }
       catch(e2) { console.warn('لم نقدر نتأكد من حالة الحساب — نتجاهل الإشارة تحسبًا للأمان.'); return; }
     }
     if (!confirm2 || !confirm2.notFound) {
@@ -1241,7 +1291,7 @@ async function handleGoogleCredentialResponse(response) {
 
   // حساب موجود بالفعل — دخول فوري
   store.profile = {
-    name: data.name || googleName, phone: data.phone,
+    name: data.name || googleName, phone: data.phone, token: data.token,
     specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
     googleEmail: email, _v6: true, _registered: true
   };
@@ -1282,7 +1332,7 @@ async function completeGoogleSignup(email, googleName) {
 
   closeModal();
   store.profile = {
-    name: data.name || googleName, phone,
+    name: data.name || googleName, phone, token: data.token,
     specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
     googleEmail: email, _v6: true, _registered: true
   };
@@ -1339,7 +1389,7 @@ async function submitLogin() {
 
   // الدخول نجح — نفتح التطبيق فورًا (ما نستناش استرجاع القضايا الأول)
   store.profile = {
-    name: data.name || '', phone, password,
+    name: data.name || '', phone, password, token: data.token,
     specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
     _v6: true, _registered: true
   };
@@ -1358,7 +1408,6 @@ async function fetchMyCasesInBackground(attempt) {
   if (!store.profile?.phone) return;
   try {
     const data = await jsonpGet({ action:'getMyData', phone: store.profile.phone, t: Date.now() }, 30000);
-    alert('🔍 تشخيص مؤقت — استرجاع القضايا:\nرقم الهاتف المستخدم: "' + store.profile.phone + '"\nعدد القضايا اللي رجعت من الشيت: ' + (data && Array.isArray(data.cases) ? data.cases.length : 'فشل/غير معروف') + '\nالرد كامل: ' + JSON.stringify(data).slice(0,300));
     if (data && data.success && Array.isArray(data.cases)) {
       const serverCases = data.cases.map(c => ({
         ...c,
@@ -1426,7 +1475,7 @@ function showProfilePage() {
       <input id="pf-name" value="${p.name||''}" placeholder="اسم المستشار / المحامي"/>
     </div>
     <div class="fg"><label>رقم الهاتف</label>
-      <input id="pf-phone" type="tel" value="${p.phone||''}" placeholder="01xxxxxxxxx"/>
+      <input id="pf-phone" type="tel" readonly title="رقم الهاتف مرتبط بحسابك" value="${p.phone||''}" placeholder="01xxxxxxxxx"/>
     </div>
     <div class="fg"><label>التخصص القانوني</label>
       <select id="pf-specialty">
@@ -1464,8 +1513,9 @@ function showProfilePage() {
     </div>` : ''}`);
 }
 
-function logoutAccount() {
+async function logoutAccount() {
   if (!confirm('هيتم تسجيل خروجك من الجهاز ده. حسابك وقضاياك هيفضلوا محفوظين، وتقدر تدخل تاني في أي وقت بنفس رقم الهاتف وكلمة السر. متأكد؟')) return;
+  try { await Promise.race([jsonpGet({ action:'logout', t: Date.now() }), new Promise(r => setTimeout(r, 2500))]); } catch(e) {}
   store.profile = null;
   store.subscription = null;
   store.cases = [];
@@ -1497,7 +1547,7 @@ function removeLogo() {
 
 function saveProfile() {
   const name = document.getElementById('pf-name').value.trim();
-  const phone = document.getElementById('pf-phone').value.trim();
+  const phone = (store.profile && store.profile.phone) || '';
   if (!name) { alert('الاسم مطلوب'); return; }
   if (!phone) { alert('رقم الهاتف مطلوب'); return; }
   store.profile = {
@@ -4695,8 +4745,9 @@ function printFullBackup() {
 }
 
 function exportBackup() {
+  const { token: _tk, ...profileNoToken } = store.profile || {};
   const backup = {
-    profile: store.profile,
+    profile: profileNoToken,
     cases: store.cases,
     archive: JSON.parse(safeGet('qd_archive','[]')),
     site: JSON.parse(safeGet('qd_site','null')),
@@ -4718,7 +4769,7 @@ function importBackup(event) {
   reader.onload = () => {
     try {
       const backup = JSON.parse(reader.result);
-      if (backup.profile) store.profile = backup.profile;
+      if (backup.profile) { const tk = store.profile && store.profile.token; store.profile = { ...backup.profile, token: tk }; }
       if (backup.cases) store.cases = backup.cases;
       save();
       if (backup.archive) safeSet('qd_archive', JSON.stringify(backup.archive));
