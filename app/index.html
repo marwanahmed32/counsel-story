@@ -391,7 +391,7 @@ let currentOfficeId = null;
 let currentUserRole = null;
 
 // ─── قاعدة بيانات المشتركين (Google Sheets) ────────────────
-const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyZ6HLyOza7-5xN6HMT1h1Ir4pnMgjAgi5hVrIx4-NSTQmlimi0X31pFYqQf49TWkas/exec";
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzl7HHHYkyzVyRYvnXR26s3PVfhZ9TiBrtd4SMUXNnBgfoEDq8qp-LDswVYXmX5W622/exec";
 const GOOGLE_CLIENT_ID = "369532043854-t2fr788td26aph5okj4m8g09gtn60orr.apps.googleusercontent.com";
 
 function initSubscriberDb() {}
@@ -1266,17 +1266,18 @@ function decodeJwt(token) {
 
 async function handleGoogleCredentialResponse(response) {
   console.log('✅ Google callback fired', response);
-  let payload;
-  try { payload = decodeJwt(response.credential); }
-  catch(e) { alert('⚠️ تعذر قراءة بيانات حساب جوجل. حاول تاني.'); return; }
-
-  const email = payload.email;
+  const credential = response.credential;
+  if (!credential) { alert('⚠️ تعذر الحصول على بيانات حساب جوجل.'); return; }
+  // decodeJwt هنا بتُستخدم بس عشان نعرض اسم جوجل في الواجهة أثناء خطوة إكمال
+  // التسجيل (لو حساب جديد)؛ التحقق الفعلي من هوية صاحب الحساب بيحصل في
+  // السيرفر من الـ credential (JWT) نفسه، مش من أي حاجة بنقرأها هنا.
+  let payload = {};
+  try { payload = decodeJwt(credential); } catch(e) {}
   const googleName = payload.name || '';
-  if (!email) { alert('⚠️ تعذر الحصول على إيميل حساب جوجل.'); return; }
 
   let data;
   try {
-    data = await jsonpGet({ action:'googleAuth', email, t: Date.now() }, 20000);
+    data = await jsonpGet({ action:'googleAuth', credential, t: Date.now() }, 20000);
   } catch(e) {
     alert('⚠️ تعذر الاتصال. تأكد من الإنترنت وحاول تاني.');
     return;
@@ -1285,7 +1286,7 @@ async function handleGoogleCredentialResponse(response) {
 
   if (data.isNewAccount) {
     // حساب جديد بجوجل — محتاجين رقم الهاتف مرة واحدة بس (للتنبيهات وربط قضاياك)
-    promptPhoneForGoogleAccount(email, googleName);
+    promptPhoneForGoogleAccount(credential, data.name || googleName);
     return;
   }
 
@@ -1293,7 +1294,7 @@ async function handleGoogleCredentialResponse(response) {
   store.profile = {
     name: data.name || googleName, phone: data.phone, token: data.token,
     specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
-    googleEmail: email, _v6: true, _registered: true
+    googleEmail: data.email || '', _v6: true, _registered: true
   };
   store.cases = [];
   store.casesSynced = false;
@@ -1304,37 +1305,41 @@ async function handleGoogleCredentialResponse(response) {
   fetchMyCasesInBackground();
 }
 
-function promptPhoneForGoogleAccount(email, googleName) {
+function promptPhoneForGoogleAccount(credential, googleName) {
   const onboardEl = document.getElementById('onboard');
   if (onboardEl) onboardEl.style.display = 'none';
+  window._pendingGoogleCredential = credential; // مش بنحطه في الـ HTML عشان ميظهرش كـ attribute قابل للتلاعب
   mset(`<div class="mh"></div><h2>📱 خطوة أخيرة</h2>
     <div style="font-size:13px;color:var(--tm);margin-bottom:16px;line-height:1.7">
       أهلاً ${googleName ? googleName : ''}! محتاجين رقم هاتفك عشان تنبيهات الجلسات والتواصل مع عملائك.
     </div>
     <div class="fg"><label>رقم الهاتف *</label><input class="ob-inp" id="gp-phone" type="tel" placeholder="01xxxxxxxxx"/></div>
     <div class="br">
-      <button class="bsave" style="width:100%" onclick="completeGoogleSignup('${email.replace(/'/g,"\\'")}','${(googleName||'').replace(/'/g,"\\'")}')">✅ إكمال التسجيل</button>
+      <button class="bsave" style="width:100%" onclick="completeGoogleSignup('${(googleName||'').replace(/'/g,"\\'")}')">✅ إكمال التسجيل</button>
     </div>`);
 }
 
-async function completeGoogleSignup(email, googleName) {
+async function completeGoogleSignup(googleName) {
   const phone = document.getElementById('gp-phone').value.trim();
   if (!phone) { alert('من فضلك أدخل رقم الهاتف'); return; }
+  const credential = window._pendingGoogleCredential;
+  if (!credential) { alert('⚠️ انتهت صلاحية جلسة تسجيل جوجل، سجّل الدخول بجوجل من جديد.'); return; }
 
   let data;
   try {
-    data = await jsonpGet({ action:'completeGoogleRegistration', phone, email, name: googleName, t: Date.now() }, 20000);
+    data = await jsonpGet({ action:'completeGoogleRegistration', phone, credential, name: googleName, t: Date.now() }, 20000);
   } catch(e) {
     alert('⚠️ تعذر الاتصال. تأكد من الإنترنت وحاول تاني.');
     return;
   }
   if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة، حاول تاني.')); return; }
 
+  window._pendingGoogleCredential = null;
   closeModal();
   store.profile = {
     name: data.name || googleName, phone, token: data.token,
     specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
-    googleEmail: email, _v6: true, _registered: true
+    googleEmail: data.email || '', _v6: true, _registered: true
   };
   store.cases = [];
   store.casesSynced = false; // ممكن الرقم ده يكون عنده قضايا قديمة فعلاً — نتأكد الأول قبل أي مزامنة
