@@ -391,7 +391,7 @@ let currentOfficeId = null;
 let currentUserRole = null;
 
 // ─── قاعدة بيانات المشتركين (Google Sheets) ────────────────
-const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycby40pHHGjHw5VFrce0Wr8MbITIoaTxCcpmsxYTydVWXAfBC9G-gELkmiJhMPceBNOMh/exec";
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxrjE9g7J7fu6tzqbbXX2HhAyHvxyAC8RqTplEwyGAqvUaZA8KuI80SSt9Opqqsg1bf/exec";
 const GOOGLE_CLIENT_ID = "369532043854-t2fr788td26aph5okj4m8g09gtn60orr.apps.googleusercontent.com";
 
 function initSubscriberDb() {}
@@ -3875,21 +3875,61 @@ function runSearch() {
 // ─── إشعارات ─────────────────────────────────────────────
 // ─── إدارة الفريق (Team Management) — Admin فقط ──────────
 // ─── لوحة تحكم إحصائيات النظام (المالك بس) ──────────────────
+// 🔐 المفتاح السري بتاع لوحة الأدمن — بيتحفظ محليًا على جهازك بس بعد أول مرة تكتبه
+// (ده مش جزء من store العادي عشان ميتصدرش مع نسخة استعادة البيانات بالغلط)
+function getAdminKey() {
+  try { return localStorage.getItem('qd_admin_key') || ''; } catch(e) { return ''; }
+}
+function setAdminKey(k) {
+  try { localStorage.setItem('qd_admin_key', k || ''); } catch(e) {}
+}
+
 async function showAdminStatsDashboard() {
   if (!isAdminAccount()) { alert('غير مصرح لك بالوصول لهذه الصفحة.'); return; }
+  let adminKey = getAdminKey();
+  if (!adminKey) {
+    adminKey = prompt('ادخل المفتاح السري للوحة الإحصائيات:') || '';
+    if (!adminKey) return;
+    setAdminKey(adminKey);
+  }
   mset(`<div class="mh"></div><h2>👑 إحصائيات النظام</h2>
     <div id="admin-stats-body" style="text-align:center;padding:30px 0;color:var(--tm);font-size:13px">⏳ جاري تحميل الإحصائيات...</div>
+    <div class="sct" style="margin-top:20px">إعادة تعيين كلمة سر محامٍ (لو نسيها)</div>
+    <div class="card" style="padding:14px">
+      <div class="fg"><label>رقم هاتف المحامي</label><input id="admin-rp-phone" type="tel" placeholder="01xxxxxxxxx"/></div>
+      <div class="fg"><label>كلمة السر الجديدة</label><input id="admin-rp-pass" type="text" placeholder="كلمة سر جديدة"/></div>
+      <button class="bsave" style="width:100%" onclick="adminResetLawyerPassword()">🔑 إعادة تعيين كلمة السر</button>
+    </div>
     <div class="br"><button class="bcan" style="width:100%" onclick="closeModal()">إغلاق</button></div>`);
 
   try {
-    const data = await jsonpGet({ action: 'getAdminStats', phone: store.profile.phone });
+    const data = await jsonpGet({ action: 'getAdminStats', adminKey });
     if (data.error) {
       document.getElementById('admin-stats-body').innerHTML = `<div style="color:var(--err);text-align:center;padding:20px 0">⚠️ ${data.error}</div>`;
+      if (/مصرح/.test(data.error)) setAdminKey(''); // مفتاح غلط — نمسحه عشان يتسأل تاني المرة الجاية
       return;
     }
     document.getElementById('admin-stats-body').innerHTML = buildAdminStatsHTML(data);
   } catch(e) {
     document.getElementById('admin-stats-body').innerHTML = `<div style="color:var(--err);text-align:center;padding:20px 0">⚠️ تعذر تحميل الإحصائيات. حاول مرة أخرى.</div>`;
+  }
+}
+
+async function adminResetLawyerPassword() {
+  const phoneEl = document.getElementById('admin-rp-phone');
+  const passEl = document.getElementById('admin-rp-pass');
+  const targetPhone = phoneEl.value.trim();
+  const newPassword = passEl.value.trim();
+  if (!targetPhone || !newPassword) { alert('ادخل رقم الهاتف وكلمة السر الجديدة'); return; }
+  const adminKey = getAdminKey();
+  if (!adminKey) { alert('مفيش مفتاح سري محفوظ'); return; }
+  try {
+    const data = await jsonpGet({ action: 'adminResetPassword', adminKey, targetPhone, newPassword });
+    if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة')); return; }
+    alert('✅ تم تغيير كلمة السر بنجاح. قول للمحامي يسجل دخول بيها.');
+    passEl.value = '';
+  } catch(e) {
+    alert('⚠️ تعذر الاتصال. حاول تاني.');
   }
 }
 
