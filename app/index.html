@@ -1989,7 +1989,7 @@ function renderChatMsgs() {
     el.innerHTML = `<div class="chat-msg ai">أهلاً بحضرتك. اسألني أي سؤال قانوني: صياغة مذكرة أو إنذار، مواعيد استئناف وطعن، دفوع مناسبة، أو تلخيص موقف قانوني. اختار قضية من فوق لو حابب أربط المحادثة بيها وأرفق مستنداتها.</div>`;
     return;
   }
-  el.innerHTML = aiChatHistory.map((m,i) => `<div class="chat-msg ${m.role==='user'?'user':'ai'}">${(m.text||'').replace(/</g,'&lt;')}${(m.role==='ai' && !m.loading) ? `<div style="margin-top:6px"><button onclick="speakText(${JSON.stringify(m.text).replace(/"/g,'&quot;')})" style="background:none;border:none;color:var(--gold);cursor:pointer;font-size:14px;padding:0">🔊 استمع</button></div>` : ''}</div>`).join('');
+  el.innerHTML = aiChatHistory.map((m,i) => `<div class="chat-msg ${m.role==='user'?'user':'ai'}">${escapeHtml(m.text||'')}</div>`).join('');
   el.scrollTop = el.scrollHeight;
 }
 
