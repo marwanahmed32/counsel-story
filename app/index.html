@@ -382,13 +382,203 @@ const ADMIN_PAYMENT_INFO = "فودافون كاش / انستاباي: 0106640060
 const MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
 const DAYS = ['الأحد','الإثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
 
-// ─── TEAM MODE (Supabase) ─────────────────────────────────
-const SUPABASE_URL = "";
-const SUPABASE_ANON_KEY = "";
-const TEAM_MODE = !!(SUPABASE_URL && SUPABASE_ANON_KEY);
-let sb = null;
+// ─── Supabase (الباك إند الجديد للحسابات/القضايا/الجلسات/المرفقات) ──
+const SUPABASE_URL = 'https://zffwhxwefstzskxfzaio.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_qdx9YcJ91aseRto38x4_8A_Yc0TPKgc';
+// ميزة "مكتب بعدة مستخدمين" (offices/office_members) لسه مش جزء من هذا
+// الدمج — فضّلنا نسيبها معطّلة عمدًا (TEAM_MODE=false) عشان متفتحش شاشة
+// دخول تانية غير متوقعة؛ الكود بتاعها لسه موجود تحت لحد ما تتفعّل لاحقًا.
+const TEAM_MODE = false;
+let sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 let currentOfficeId = null;
 let currentUserRole = null;
+
+// ═══════════════════════════════════════════════════════════
+// طبقة Supabase الجديدة — بديل قاعدة بيانات المشتركين (كانت Google Sheets)
+// مدموجة هنا من: supabase-auth.js + supabase-cases.js +
+// supabase-attachments-ai-admin.js
+// ═══════════════════════════════════════════════════════════
+function phoneToAuthEmail(phone) {
+  const clean = normPhoneForAuth(phone);
+  return `p${clean}@counselstory.auth`;
+}
+function normPhoneForAuth(phone) {
+  return String(phone || '').replace(/[^\d]/g, '').replace(/^20/, '').replace(/^0/, '');
+}
+async function sbRegister(phone, password, name) {
+  const email = phoneToAuthEmail(phone);
+  const { data, error } = await sb.auth.signUp({
+    email, password,
+    options: { data: { phone: normPhoneForAuth(phone), name: name || '' } }
+  });
+  if (error) {
+    if (/already registered/i.test(error.message)) {
+      return { success: false, error: 'الرقم ده مسجّل بحساب موجود بالفعل. استخدم "تسجيل الدخول".' };
+    }
+    return { success: false, error: error.message };
+  }
+  return { success: true, session: data.session };
+}
+async function sbLogin(phone, password) {
+  const email = phoneToAuthEmail(phone);
+  const { data, error } = await sb.auth.signInWithPassword({ email, password });
+  if (error) return { success: false, error: 'رقم الهاتف أو كلمة السر غير صحيحة' };
+  return { success: true, session: data.session };
+}
+async function sbLoginWithGoogle() {
+  const { error } = await sb.auth.signInWithOAuth({
+    provider: 'google',
+    options: { redirectTo: window.location.href }
+  });
+  if (error) alert('⚠️ تعذر بدء تسجيل الدخول بجوجل: ' + error.message);
+}
+async function sbGetCurrentProfile() {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return null;
+  const { data: profile, error } = await sb.from('profiles').select('*').eq('id', session.user.id).single();
+  if (error || !profile) return null;
+  return { session, profile };
+}
+async function sbCompleteGooglePhone(phone) {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return { success: false, error: 'انتهت الجلسة، سجّل دخول بجوجل من جديد' };
+  const cleanPhone = normPhoneForAuth(phone);
+  const { error } = await sb.from('profiles').update({ phone: cleanPhone }).eq('id', session.user.id);
+  if (error) {
+    if (/duplicate/i.test(error.message)) return { success: false, error: 'رقم الهاتف ده مستخدم بالفعل بحساب تاني' };
+    return { success: false, error: error.message };
+  }
+  return { success: true };
+}
+async function sbLogout() { await sb.auth.signOut(); }
+async function sbChangePassword(newPassword) {
+  const { error } = await sb.auth.updateUser({ password: newPassword });
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+
+async function sbGetCases() {
+  const { data, error } = await sb.from('cases').select('*, attachments(*)').order('created_at', { ascending: false });
+  if (error) return { success: false, error: error.message };
+  return { success: true, cases: data };
+}
+async function sbCreateCase(c) {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return { success: false, error: 'انتهت الجلسة' };
+  const { data, error } = await sb.from('cases').insert({
+    lawyer_id: session.user.id, name: c.name || '', client: c.client || '', client_role: c.clientRole || '',
+    opponent: c.opponent || '', opponent_role: c.opponentRole || '', type: c.type || '', status: c.status || '',
+    court: c.court || '', case_num: c.caseNum || '', notes: c.notes || ''
+  }).select().single();
+  if (error) return { success: false, error: error.message };
+  return { success: true, case: data };
+}
+async function sbUpdateCase(id, c) {
+  const { error } = await sb.from('cases').update({
+    name: c.name || '', client: c.client || '', client_role: c.clientRole || '', opponent: c.opponent || '',
+    opponent_role: c.opponentRole || '', type: c.type || '', status: c.status || '', court: c.court || '',
+    case_num: c.caseNum || '', notes: c.notes || '', updated_at: new Date().toISOString()
+  }).eq('id', id);
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+async function sbDeleteCase(id) {
+  const { error } = await sb.from('cases').delete().eq('id', id);
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+async function sbGetSessions() {
+  const { data, error } = await sb.from('sessions').select('*').order('session_date');
+  if (error) return { success: false, error: error.message };
+  return { success: true, sessions: data };
+}
+async function sbCreateSession(s) {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return { success: false, error: 'انتهت الجلسة' };
+  const { data, error } = await sb.from('sessions').insert({
+    lawyer_id: session.user.id, case_id: s.caseId || null, session_date: s.date, session_time: s.time || '', notes: s.notes || ''
+  }).select().single();
+  if (error) return { success: false, error: error.message };
+  return { success: true, session: data };
+}
+async function sbDeleteSession(id) {
+  const { error } = await sb.from('sessions').delete().eq('id', id);
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+
+async function sbUploadAttachment(caseId, file, mimeType) {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return { success: false, error: 'انتهت الجلسة' };
+  const path = `${session.user.id}/${Date.now()}_${file.name}`;
+  const { error: upErr } = await sb.storage.from('attachments').upload(path, file, { contentType: mimeType, upsert: false });
+  if (upErr) return { success: false, error: upErr.message };
+  const { data, error } = await sb.from('attachments').insert({
+    case_id: caseId, lawyer_id: session.user.id, name: file.name,
+    type: mimeType === 'application/pdf' ? 'application/pdf' : 'image', storage_path: path
+  }).select().single();
+  if (error) return { success: false, error: error.message };
+  return { success: true, attachment: data };
+}
+async function sbGetAttachmentUrl(storagePath, expiresInSeconds = 300) {
+  const { data, error } = await sb.storage.from('attachments').createSignedUrl(storagePath, expiresInSeconds);
+  if (error) return { success: false, error: error.message };
+  return { success: true, url: data.signedUrl };
+}
+async function sbDeleteAttachment(id, storagePath) {
+  await sb.storage.from('attachments').remove([storagePath]);
+  const { error } = await sb.from('attachments').delete().eq('id', id);
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+async function sbGetAiChats() {
+  const { data, error } = await sb.from('ai_chats').select('chat_key, messages');
+  if (error) return { success: false, error: error.message };
+  const chats = {};
+  (data || []).forEach(row => { chats[row.chat_key] = row.messages; });
+  return { success: true, chats };
+}
+async function sbSaveAiChat(chatKey, messages) {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return { success: false, error: 'انتهت الجلسة' };
+  const { error } = await sb.from('ai_chats').upsert({
+    lawyer_id: session.user.id, chat_key: chatKey, messages, updated_at: new Date().toISOString()
+  }, { onConflict: 'lawyer_id,chat_key' });
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+async function sbGetAdminStats(adminKey) {
+  const { data, error } = await sb.rpc('get_admin_stats', { admin_key: adminKey });
+  if (error) return { error: error.message };
+  return data;
+}
+async function sbAdminSetPlan(adminKey, phone, plan, days) {
+  const { data, error } = await sb.rpc('admin_set_plan', { admin_key: adminKey, lawyer_phone: phone, new_plan: plan, extend_days: days || 30 });
+  if (error) return { success: false, error: error.message };
+  return data;
+}
+async function sbAdminGrantExtra(adminKey, phone, extraAi, extraLegal) {
+  const { data, error } = await sb.rpc('admin_grant_extra', { admin_key: adminKey, lawyer_phone: phone, extra_ai: extraAi || 0, extra_legal: extraLegal || 0 });
+  if (error) return { success: false, error: error.message };
+  return data;
+}
+async function sbAdminResetPassword(adminKey, phone, newPassword) {
+  const { data, error } = await sb.functions.invoke('admin-reset-password', { body: { adminKey, phone, newPassword } });
+  if (error) {
+    // مكتبة Supabase بترجع رسالة عامة مش مفيدة ("non-2xx")، فنحاول نقرأ النص الحقيقي
+    // اللي رجّعته الفانكشن نفسها من جوه الـ Response المرفق مع الخطأ
+    let realMsg = error.message;
+    try {
+      if (error.context && typeof error.context.json === 'function') {
+        const body = await error.context.clone().json();
+        if (body && body.error) realMsg = body.error;
+      }
+    } catch(e) {}
+    return { success: false, error: realMsg };
+  }
+  return data;
+}
+// ─── نهاية طبقة Supabase المدموجة ───────────────────────────
 
 // ─── قاعدة بيانات المشتركين (Google Sheets) ────────────────
 const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxY3rfGLh8M1Bn8Cdoq54qoY7jfOJELaS9h6r2Tu7Z8lOOM0pkdmvKIMZ8LZ9YCHccG/exec";
@@ -445,8 +635,10 @@ function forceRelogin() {
 async function jsonpGet(params, timeoutMs = 15000) {
   let data = await _jsonpGetRaw(withAuth(params), timeoutMs);
   if (data && data.authError) {
-    if (await refreshSession()) data = await _jsonpGetRaw(withAuth(params), timeoutMs);
-    else forceRelogin();
+    // ملحوظة: نظام الدخول بقى على Supabase، فتوكن الشيت القديم غالبًا فاضي.
+    // بدل ما نعمل Reload/Alert (ده كان بيكرر نفسه لما المستخدم داخل بسوبابيز)،
+    // نتجاهل الخطأ ده بهدوء — المزامنة دي ثانوية (باقة/واتساب) ومش حرجة لعمل الموقع.
+    console.warn('⚠️ apps-script auth error (ignored, legacy sync only):', params.action);
   }
   return data;
 }
@@ -454,8 +646,7 @@ async function jsonpGet(params, timeoutMs = 15000) {
 async function postForm(payload, timeoutMs = 20000) {
   let r = await _postFormRaw(withAuth(payload), timeoutMs);
   if (r.ok && r.data && r.data.authError) {
-    if (await refreshSession()) r = await _postFormRaw(withAuth(payload), timeoutMs);
-    else forceRelogin();
+    console.warn('⚠️ apps-script auth error (ignored, legacy sync only):', payload.action);
   }
   return r;
 }
@@ -539,25 +730,10 @@ async function registerSubscriber() {
   if (!store.profile?.phone || !store.profile?.name) return;
   if (store.profile._registered) return; // سجّل قبل كده
 
-  let data;
-  try {
-    data = await jsonpGet({ action:'register', phone: store.profile.phone, name: store.profile.name, password: store.profile.password || '', t: Date.now() }, 20000);
-  } catch(e) {
-    console.error('❌ فشل تسجيل البيانات (اتصال):', e);
-    alert('⚠️ تعذر تسجيل بياناتك في قاعدة البيانات. تأكد من اتصال الإنترنت وحاول تفتح التطبيق تاني بعد شوية.');
-    return;
-  }
+  const result = await sbRegister(store.profile.phone, store.profile.password || '', store.profile.name);
 
-  if (data.success) {
-    if (data.token) store.profile.token = data.token;
-    store.profile._registered = true;
-    save();
-    return;
-  }
-
-  // لو السيرفر رد برسالة رفض صريحة (الرقم مسجّل بحساب موجود، أو كلمة السر مستخدمة من حساب تاني) — نوريها فورًا
-  if (data.error) {
-    alert('⚠️ ' + data.error + '\n\nهيتم تحويلك لشاشة تسجيل الدخول.');
+  if (!result.success) {
+    alert('⚠️ ' + (result.error || 'تعذر تسجيل بياناتك. تأكد من اتصال الإنترنت وحاول تاني.') + '\n\nهيتم تحويلك لشاشة تسجيل الدخول.');
     store.profile = null;
     store.subscription = null;
     save();
@@ -566,12 +742,16 @@ async function registerSubscriber() {
     return;
   }
 
-  console.error('❌ فشل تسجيل البيانات:', data);
-  alert('⚠️ تعذر تسجيل بياناتك في قاعدة البيانات. تأكد من اتصال الإنترنت وحاول تفتح التطبيق تاني بعد شوية.');
+  store.profile._registered = true;
+  save();
+  fetchMyCasesInBackground();
 }
 
-// يبعت بيانات البروفايل المحدّثة للشيت (بيتنفذ كل ما المستشار يحفظ بياناته)
-async function pushProfileToSheet() {
+// ⛔ تذكير واتساب للجلسات + مزامنة الشيت القديم: اتشال نهائيًا بطلب المستخدم.
+// الدوال دي بقت بدون أي تأثير (no-op) عمدًا بدل ما نمسح عشرات نقاط الاستدعاء
+// المنتشرة في الملف (أأمن من تعديل كل سطر لوحده وخطر نكسر حاجة بالغلط).
+async function pushProfileToSheet() { return; }
+async function _pushProfileToSheet_OLD() {
   if (!store.profile?.phone || !store.profile?.name) return;
   try {
     const data = await jsonpGet({
@@ -596,7 +776,8 @@ async function pushProfileToSheet() {
 function casesSyncAllowed() { return store.casesSynced !== false; }
 
 let casesSyncTimer = null;
-function syncCasesToSheet() {
+function syncCasesToSheet() { return; }
+function _syncCasesToSheet_OLD() {
   if (!casesSyncAllowed()) return; // لسه مستنيين نجيب القضايا الأصلية الأول
   clearTimeout(casesSyncTimer);
   casesSyncTimer = setTimeout(async () => {
@@ -615,7 +796,7 @@ function syncCasesToSheet() {
       totalFee: c.totalFee || 0,
       paid: c.paid || 0,
       notes: c.notes || '',
-      attachments: (c.attachments || []).filter(a=>a.fileId).map(a => ({ name:a.name, type:a.type, fileId:a.fileId, addedAt:a.addedAt })),
+      attachments: (c.attachments || []).filter(a=>a.fileId||a.sbId).map(a => ({ name:a.name, type:a.type, fileId:a.fileId||a.sbId, addedAt:a.addedAt })),
       adminTasks: (c.adminTasks || [])
     }));
     const casesJson = JSON.stringify(summary);
@@ -651,7 +832,8 @@ function syncCasesToSheet() {
 
 // يبعت كل الجلسات القادمة للشيت — يُستخدم من الباك إند لإرسال تذكير واتساب قبل 24 ساعة
 let sessionsSyncTimer = null;
-function syncSessionsToSheet() {
+function syncSessionsToSheet() { return; }
+function _syncSessionsToSheet_OLD() {
   clearTimeout(sessionsSyncTimer);
   sessionsSyncTimer = setTimeout(async () => {
     if (!store.profile?.phone) return;
@@ -691,7 +873,7 @@ async function syncAiChatsFromServer() {
   if (_aiChatsSyncedOnce) return;
   _aiChatsSyncedOnce = true;
   try {
-    const data = await jsonpGet({ action: 'getAiChats', t: Date.now() });
+    const data = await sbGetAiChats();
     if (data && data.success && data.chats) {
       store.legalChats = Object.assign({}, data.chats, store.legalChats || {});
       save();
@@ -704,7 +886,16 @@ async function syncAiChatsFromServer() {
   } catch(e) { /* مش حرج — المحادثة المحلية تفضل شغالة لحد ما ينجح المزامنة لاحقًا */ }
 }
 
+// ⛔ المزامنة القديمة (جوجل شيتس) اتشالت — الباقة/الرصيد بقوا بييجوا من
+// Supabase عن طريق fetchMyCasesInBackground()، والشات بيتزامن في نفس الدالة.
 async function syncSubscriberRecord() {
+  if (!store.profile?.phone) return;
+  if (!store.subscription) { initSubscription(); save(); }
+  syncAiChatsFromServer();
+  fetchMyCasesInBackground();
+  return;
+}
+async function _syncSubscriberRecord_OLD() {
   if (!store.profile?.phone) return;
   if (!store.subscription) { initSubscription(); save(); }
   syncAiChatsFromServer();
@@ -1053,10 +1244,10 @@ function setPlan(planKey) {
 // ─── ONBOARDING / AUTH ───────────────────────────────────
 function checkOnboard() {
   if (TEAM_MODE) {
-    sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
     checkTeamAuth();
   } else if (!store.profile) {
     showOnboard();
+    checkSupabaseSessionOnLoad(); // لو راجعين من ريدايركت تسجيل دخول جوجل
   } else {
     initApp();
   }
@@ -1175,13 +1366,7 @@ async function saveNewPassword() {
   if (!pass || pass.length < 4) { alert('كلمة السر لازم تكون 4 حروف/أرقام على الأقل'); return; }
   if (pass !== pass2) { alert('كلمة السر وتأكيدها مش متطابقين'); return; }
 
-  let data;
-  try {
-    data = await jsonpGet({ action:'setPassword', phone: store.profile.phone, password: pass, t: Date.now() }, 20000);
-  } catch(e) {
-    alert('⚠️ تعذر الاتصال. تأكد من الإنترنت وحاول تاني.');
-    return;
-  }
+  const data = await sbChangePassword(pass);
 
   if (!data.success) {
     alert('❌ ' + (data.error || 'تعذر حفظ كلمة السر، حاول تاني.'));
@@ -1255,29 +1440,45 @@ function showOnboard() {
   initGoogleSignIn();
 }
 
-// ─── تسجيل الدخول بجوجل ─────────────────────────────────────
+// ─── تسجيل الدخول بجوجل (Supabase OAuth — Redirect flow) ──────
 function initGoogleSignIn() {
-  if (!window.google || !google.accounts || !google.accounts.id) {
-    // مكتبة جوجل لسه ما حمّلتش، نجرب تاني بعد شوية
-    setTimeout(initGoogleSignIn, 400);
-    return;
-  }
-  try {
-    google.accounts.id.initialize({
-      client_id: GOOGLE_CLIENT_ID,
-      callback: handleGoogleCredentialResponse,
-      use_fedcm_for_prompt: false
-    });
-    const btnEl = document.getElementById('google-signin-btn');
-    if (btnEl) {
-      google.accounts.id.renderButton(btnEl, {
-        theme: 'outline', size: 'large', text: 'continue_with', shape: 'pill', width: 300, locale: 'ar'
-      });
+  const btnEl = document.getElementById('google-signin-btn');
+  if (!btnEl) return;
+  btnEl.innerHTML = `<button type="button" onclick="sbLoginWithGoogle()" style="width:300px;max-width:100%;display:flex;align-items:center;justify-content:center;gap:10px;padding:11px 18px;border-radius:999px;border:1px solid var(--br2);background:#fff;color:#1f1f1f;font-weight:700;font-size:14px;cursor:pointer;font-family:inherit">
+    <span style="font-size:16px">🔵</span> المتابعة بحساب جوجل
+  </button>`;
+}
+
+// ─── بعد الرجوع من جوجل (أو عند تحميل الصفحة): نتأكد هل فيه جلسة Supabase
+// نشطة بالفعل (دخول بجوجل كان ناجح)، ولو حساب جديد لسه محتاج رقم هاتف ──
+async function checkSupabaseSessionOnLoad() {
+  let result;
+  try { result = await sbGetCurrentProfile(); } catch(e) { return; }
+  if (!result || !result.profile) return; // مفيش جلسة Supabase نشطة — نكمّل بالتدفق العادي (onboard/login)
+
+  const profile = result.profile;
+  if (!profile.phone) {
+    // حساب جوجل جديد — لسه محتاج رقم هاتف قبل ما يدخل التطبيق
+    let phone = '';
+    while (!phone) {
+      phone = (prompt('أهلاً! محتاجين رقم هاتفك عشان تنبيهات الجلسات والتواصل مع عملائك:') || '').trim();
+      if (phone === '') { if (!confirm('هتحتاج تدخل رقم الهاتف عشان تكمّل. تحاول تاني؟')) return; }
     }
-    console.log('✅ Google Sign-In initialized');
-  } catch(e) {
-    console.warn('تعذر تحميل تسجيل الدخول بجوجل:', e);
+    const r = await sbCompleteGooglePhone(phone);
+    if (!r.success) { alert('⚠️ ' + (r.error || 'تعذر حفظ رقم الهاتف، حاول تسجّل الدخول بجوجل تاني.')); return; }
+    profile.phone = normPhoneForAuth(phone);
   }
+
+  const onboardEl = document.getElementById('onboard');
+  if (onboardEl) onboardEl.remove();
+  store.profile = {
+    name: profile.name || '', phone: profile.phone, _v6: true, _registered: true
+  };
+  store.cases = [];
+  store.casesSynced = false;
+  save();
+  initApp();
+  fetchMyCasesInBackground();
 }
 
 function decodeJwt(token) {
@@ -1287,91 +1488,11 @@ function decodeJwt(token) {
   return JSON.parse(json);
 }
 
-async function handleGoogleCredentialResponse(response) {
-  console.log('✅ Google callback fired', response);
-  const credential = response.credential;
-  if (!credential) { alert('⚠️ تعذر الحصول على بيانات حساب جوجل.'); return; }
-  // decodeJwt هنا بتُستخدم بس عشان نعرض اسم جوجل في الواجهة أثناء خطوة إكمال
-  // التسجيل (لو حساب جديد)؛ التحقق الفعلي من هوية صاحب الحساب بيحصل في
-  // السيرفر من الـ credential (JWT) نفسه، مش من أي حاجة بنقرأها هنا.
-  let payload = {};
-  try { payload = decodeJwt(credential); } catch(e) {}
-  const googleName = payload.name || '';
-
-  let data;
-  try {
-    data = await jsonpGet({ action:'googleAuth', credential, t: Date.now() }, 20000);
-  } catch(e) {
-    alert('⚠️ تعذر الاتصال. تأكد من الإنترنت وحاول تاني.');
-    return;
-  }
-  if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة، حاول تاني.')); return; }
-
-  if (data.isNewAccount) {
-    // حساب جديد بجوجل — محتاجين رقم الهاتف مرة واحدة بس (للتنبيهات وربط قضاياك)
-    promptPhoneForGoogleAccount(credential, data.name || googleName);
-    return;
-  }
-
-  // حساب موجود بالفعل — دخول فوري
-  store.profile = {
-    name: data.name || googleName, phone: data.phone, token: data.token,
-    specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
-    googleEmail: data.email || '', _v6: true, _registered: true
-  };
-  store.cases = [];
-  store.casesSynced = false;
-  save();
-  const onboardEl = document.getElementById('onboard');
-  if (onboardEl) onboardEl.remove();
-  initApp();
-  fetchMyCasesInBackground();
-}
-
-function promptPhoneForGoogleAccount(credential, googleName) {
-  const onboardEl = document.getElementById('onboard');
-  if (onboardEl) onboardEl.style.display = 'none';
-  window._pendingGoogleCredential = credential; // مش بنحطه في الـ HTML عشان ميظهرش كـ attribute قابل للتلاعب
-  mset(`<div class="mh"></div><h2>📱 خطوة أخيرة</h2>
-    <div style="font-size:13px;color:var(--tm);margin-bottom:16px;line-height:1.7">
-      أهلاً ${googleName ? googleName : ''}! محتاجين رقم هاتفك عشان تنبيهات الجلسات والتواصل مع عملائك.
-    </div>
-    <div class="fg"><label>رقم الهاتف *</label><input class="ob-inp" id="gp-phone" type="tel" placeholder="01xxxxxxxxx"/></div>
-    <div class="br">
-      <button class="bsave" style="width:100%" onclick="completeGoogleSignup('${(googleName||'').replace(/'/g,"\\'")}')">✅ إكمال التسجيل</button>
-    </div>`);
-}
-
-async function completeGoogleSignup(googleName) {
-  const phone = document.getElementById('gp-phone').value.trim();
-  if (!phone) { alert('من فضلك أدخل رقم الهاتف'); return; }
-  const credential = window._pendingGoogleCredential;
-  if (!credential) { alert('⚠️ انتهت صلاحية جلسة تسجيل جوجل، سجّل الدخول بجوجل من جديد.'); return; }
-
-  let data;
-  try {
-    data = await jsonpGet({ action:'completeGoogleRegistration', phone, credential, name: googleName, t: Date.now() }, 20000);
-  } catch(e) {
-    alert('⚠️ تعذر الاتصال. تأكد من الإنترنت وحاول تاني.');
-    return;
-  }
-  if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة، حاول تاني.')); return; }
-
-  window._pendingGoogleCredential = null;
-  closeModal();
-  store.profile = {
-    name: data.name || googleName, phone, token: data.token,
-    specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
-    googleEmail: data.email || '', _v6: true, _registered: true
-  };
-  store.cases = [];
-  store.casesSynced = false; // ممكن الرقم ده يكون عنده قضايا قديمة فعلاً — نتأكد الأول قبل أي مزامنة
-  save();
-  const onboardEl = document.getElementById('onboard');
-  if (onboardEl) onboardEl.remove();
-  initApp();
-  fetchMyCasesInBackground();
-}
+// ملحوظة: تسجيل الدخول بجوجل بقى بيتم بالكامل عن طريق Supabase OAuth
+// (sbLoginWithGoogle + checkSupabaseSessionOnLoad فوق)، مش عن طريق Google
+// Identity Services/JWT القديمة. الدوال القديمة (handleGoogleCredentialResponse،
+// promptPhoneForGoogleAccount، completeGoogleSignup) اتشالت لأنها كانت بتعتمد
+// على endpoint في Apps Script مالوش لزوم دلوقتي.
 
 function toggleOnboardMode(mode) {
   const isLogin = mode === 'login';
@@ -1392,88 +1513,109 @@ async function submitLogin() {
   const btn = document.querySelector('#ob-form-login .ob-btn');
   btn.disabled = true; btn.textContent = 'جاري التحقق...';
 
-  let data;
-  try {
-    data = await jsonpGet({ action:'login', phone, password, t: Date.now() }, 20000);
-  } catch(e) {
-    btn.disabled = false; btn.textContent = 'تسجيل الدخول ←';
-    alert('⚠️ تعذر الاتصال. تأكد من الإنترنت وحاول تاني.');
-    return;
-  }
+  const result = await sbLogin(phone, password);
   btn.disabled = false; btn.textContent = 'تسجيل الدخول ←';
 
-  if (data.error) {
-    alert('⚠️ ' + data.error);
-    return;
-  }
-  if (data.notFound) {
-    alert('مفيش حساب مسجّل بالرقم ده. سجّلي حساب جديد.');
-    return;
-  }
-  if (!data.success) {
-    alert('❌ ' + (data.error || 'كلمة السر غير صحيحة، حاول تاني.'));
+  if (!result.success) {
+    alert('❌ ' + (result.error || 'كلمة السر غير صحيحة، حاول تاني.'));
     return;
   }
 
   // الدخول نجح — نفتح التطبيق فورًا (ما نستناش استرجاع القضايا الأول)
-  store.profile = {
-    name: data.name || '', phone, password, token: data.token,
-    specialty: data.specialty || '', websiteUrl: data.websiteUrl || '',
-    _v6: true, _registered: true
-  };
+  store.profile = { name: '', phone, password, _v6: true, _registered: true };
   store.cases = [];
   store.casesSynced = false; // نمنع أي مزامنة للشيت لحد ما نجيب القضايا الأصلية الأول
   save();
   document.getElementById('onboard').remove();
   initApp();
 
-  // نجيب القضايا والجلسات في طلب منفصل بعد كده، من غير ما نعطّل الدخول
+  // نجيب القضايا والجلسات والبروفايل ومحادثات الباحث القانوني من Supabase
   fetchMyCasesInBackground();
 }
 
-async function fetchMyCasesInBackground(attempt) {
-  attempt = attempt || 1;
+// بديل Supabase لـ getMyData القديمة: بيجيب القضايا + الجلسات + البروفايل +
+// محادثات الباحث القانوني كلهم مرة واحدة، ويبني شكل store.cases المعتاد.
+async function fetchMyCasesInBackground() {
   if (!store.profile?.phone) return;
   try {
-    const data = await jsonpGet({ action:'getMyData', phone: store.profile.phone, t: Date.now() }, 30000);
-    if (data && data.success && Array.isArray(data.cases)) {
-      const serverCases = data.cases.map(c => ({
-        ...c,
-        sessions: c.sessions || [],
-        payments: c.payments || [],
-        adminTasks: c.adminTasks || [],
-        attachments: c.attachments || [],
-        notes: c.notes || ''
+    const [casesRes, sessRes, profRes] = await Promise.all([sbGetCases(), sbGetSessions(), sbGetCurrentProfile()]);
+
+    // لو عنده جلسة دخول صالحة بسوبابيز بس البروفايل مش موجود، يبقى حسابه
+    // اتمسح من لوحة الأدمن — نسجّل خروجه من على جهازه فورًا بدل ما نستنى
+    // التوكن ينتهي لوحده
+    if (!profRes) {
+      const { data: { session } } = await sb.auth.getSession();
+      if (session) {
+        alert('⚠️ تم حذف حسابك أو إيقافه. تواصل مع الإدارة لمزيد من التفاصيل.');
+        await sbLogout();
+        store.profile = null; store.subscription = null; store.cases = [];
+        save();
+        location.reload();
+        return;
+      }
+    }
+
+    if (profRes && profRes.profile) {
+      store.profile.name = profRes.profile.name || store.profile.name;
+      store.profile.specialty = profRes.profile.specialty || store.profile.specialty || '';
+      store.profile.websiteUrl = profRes.profile.website_url || store.profile.websiteUrl || '';
+
+      // مزامنة الباقة من جدول profiles (لو الأدمن غيّرها من لوحة الإحصائيات)
+      if (!store.subscription) initSubscription();
+      const srvPlan = profRes.profile.plan;
+      if (srvPlan && PLANS[srvPlan] && srvPlan !== store.subscription.plan) {
+        store.subscription.plan = srvPlan;
+        store.subscription.paidUntil = profRes.profile.plan_expiry || store.subscription.paidUntil;
+        store.subscription.weekStart = getWeekStart();
+        store.subscription.aiUsedThisWeek = 0;
+        store.subscription.legalUsedThisWeek = 0;
+      }
+      // رصيد إضافي بيمنحه الأدمن (خارج حدود الباقة) — بنحسب "الإضافة" فقط
+      // (الفرق بين القيمة الجديدة والقديمة) عشان ميتصفرّش اللي استخدمه المحامي بالفعل
+      if (typeof profRes.profile.extra_ai_granted === 'number' && profRes.profile.extra_ai_granted !== store.subscription.extraAiGranted) {
+        store.subscription.extraAiGranted = profRes.profile.extra_ai_granted;
+      }
+      if (typeof profRes.profile.extra_legal_granted === 'number' && profRes.profile.extra_legal_granted !== store.subscription.extraLegalGranted) {
+        store.subscription.extraLegalGranted = profRes.profile.extra_legal_granted;
+      }
+      save();
+      const hdr = document.getElementById('hdr-name');
+      if (hdr) hdr.textContent = store.profile.name || 'مستشار';
+    }
+
+    if (casesRes && casesRes.success) {
+      const sessionsByCase = {};
+      if (sessRes && sessRes.success) {
+        (sessRes.sessions || []).forEach(s => {
+          (sessionsByCase[s.case_id] = sessionsByCase[s.case_id] || []).push({
+            id: s.id, _sbId: s.id, date: s.session_date, time: s.session_time || '10:00',
+            desc: s.notes || 'جلسة', status: 'upcoming'
+          });
+        });
+      }
+      const serverCases = casesRes.cases.map(c => ({
+        id: c.id, _sbId: c.id,
+        name: c.name, client: c.client || '', clientRole: c.client_role || '',
+        opponent: c.opponent || '', opponentRole: c.opponent_role || '',
+        type: c.type || '', status: c.status || 'active', court: c.court || '',
+        caseNum: c.case_num || '', notes: c.notes || '',
+        totalFee: 0, paid: 0, // ⚠️ الأتعاب/المدفوعات لسه مش جزء من سكيمة Supabase الحالية
+        sessions: sessionsByCase[c.id] || [], payments: [], adminTasks: [],
+        attachments: (c.attachments || []).map(a => ({
+          name: a.name, type: a.type, sbId: a.id, storagePath: a.storage_path,
+          addedAt: a.created_at ? new Date(a.created_at).toLocaleDateString('ar-EG') : ''
+        }))
       }));
-      // لو اتضافت قضايا محليًا وإحنا لسه مستنيين الاسترجاع، نضمّها للنتيجة بدل ما نضيّعها
       const serverIds = new Set(serverCases.map(c => c.id));
       const localOnly = (store.cases || []).filter(c => !serverIds.has(c.id));
       store.cases = [...serverCases, ...localOnly];
-      store.casesSynced = true; // محفوظة دائمة — متتفقدش لو الصفحة اتحمّلت تاني
+      store.casesSynced = true;
       save();
       render(true);
-      if (serverCases.length) {
-        alert(`✅ تم استرجاع ${serverCases.length} قضية من حسابك.`);
-      }
-      // لو كانت فيه أي قضية اتضافت محليًا وإنتي مستنية الاسترجاع، هنزامنها فورًا دلوقتي
-      syncCasesToSheet();
-    } else {
-      console.warn('⚠️ تعذر استرجاع القضايا (محاولة ' + attempt + '):', data);
-      retryFetchMyCases(attempt);
     }
+    syncAiChatsFromServer();
   } catch(e) {
-    console.warn('⚠️ فشل استرجاع القضايا في الخلفية (محاولة ' + attempt + '):', e);
-    retryFetchMyCases(attempt);
-  }
-}
-
-function retryFetchMyCases(attempt) {
-  if (attempt < 4) {
-    setTimeout(() => fetchMyCasesInBackground(attempt + 1), 4000);
-  } else {
-    // فشلنا كذا مرة — نسيب القفل شغال (أهم من إننا نخاطر بمسح بيانات حقيقية)
-    // ونوري تحذير واضح بدل ما نفتح الباب لمزامنة فاضية بالغلط
-    alert('⚠️ تعذر استرجاع قضاياك القديمة من الشيت. عشان بياناتك متتعملش overwrite بالغلط، تم إيقاف المزامنة مؤقتًا.\nمن فضلك اقفلي الموقع وافتحيه تاني بعد ما تتأكدي من اتصال الإنترنت.');
+    console.warn('⚠️ فشل استرجاع بيانات الحساب من Supabase:', e);
   }
 }
 
@@ -1543,7 +1685,7 @@ function showProfilePage() {
 
 async function logoutAccount() {
   if (!confirm('هيتم تسجيل خروجك من الجهاز ده. حسابك وقضاياك هيفضلوا محفوظين، وتقدر تدخل تاني في أي وقت بنفس رقم الهاتف وكلمة السر. متأكد؟')) return;
-  try { await Promise.race([jsonpGet({ action:'logout', t: Date.now() }), new Promise(r => setTimeout(r, 2500))]); } catch(e) {}
+  try { await Promise.race([sbLogout(), new Promise(r => setTimeout(r, 2500))]); } catch(e) {}
   store.profile = null;
   store.subscription = null;
   store.cases = [];
@@ -1841,9 +1983,10 @@ async function attachDocToChat(file) {
     const base64 = dataUrl.split(',')[1];
     const mimeType = isPdf ? 'application/pdf' : (file.type || 'image/jpeg');
 
-    const result = await uploadAttachmentToDrive(c, file.name, dataUrl, mimeType);
+    const uploadFile = isPdf ? file : dataUrlToFile(dataUrl, file.name, mimeType);
+    const result = await uploadAttachmentToDrive(c, uploadFile, mimeType);
     if (!c.attachments) c.attachments = [];
-    c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
+    c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', sbId: result.sbId, storagePath: result.storagePath, addedAt: new Date().toLocaleDateString('ar-EG') });
     save(); syncCasesToSheet();
 
     const chatKey = currentLegalCaseId || 'general';
@@ -1891,7 +2034,7 @@ function saveLegalChat() {
   // الجهاز أو اتمسحت بيانات المتصفح. بنشيل علامة "loading" ومنبعتش أي
   // base64 (المستندات بتتبعت مؤقتًا بس وقت السؤال، مش بتتخزن في سجل الشات).
   const cleanMessages = aiChatHistory.filter(m => !m.loading).map(m => ({ role: m.role, text: m.text }));
-  postForm({ action: 'saveAiChat', chatKey, messages: cleanMessages }, 15000).catch(() => {});
+  sbSaveAiChat(chatKey, cleanMessages).catch(() => {});
 }
 
 // ─── إدخال صوتي (Web Speech API) ────────────────────────────
@@ -2164,7 +2307,7 @@ function confirmPlanChange(planKey) {
 async function refreshPlanFromSheet() {
   const btn = document.querySelector('button[onclick="refreshPlanFromSheet()"]');
   if (btn) { btn.textContent = '⏳ جاري التحديث...'; btn.disabled = true; }
-  await syncSubscriberRecord();
+  await fetchMyCasesInBackground();
   closeModal();
   showPlansPage();
 }
@@ -3427,6 +3570,10 @@ function addCase() {
   store.cases.unshift(newCase);
   save(); closeModal(); render();
   syncCasesToSheet();
+  sbCreateCase(newCase).then(r => {
+    if (r.success) { newCase._sbId = r.case.id; save(); }
+    else console.warn('⚠️ sbCreateCase failed:', r.error);
+  });
 
   // لو المستشار اختار ملفات وقت إضافة القضية، ارفعها فورًا وأضفها للقضية الجديدة
   const files = document.getElementById('f-attachments')?.files;
@@ -3444,9 +3591,10 @@ async function uploadInitialAttachments(caseId, fileList) {
       const dataUrl = isPdf
         ? await new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(r.result); r.onerror=rej; r.readAsDataURL(file); })
         : await compressImage(file, 1400, 0.8);
-      const result = await uploadAttachmentToDrive(c, file.name, dataUrl, file.type);
+      const uploadFile = isPdf ? file : dataUrlToFile(dataUrl, file.name, file.type);
+      const result = await uploadAttachmentToDrive(c, uploadFile, file.type);
       c.attachments = c.attachments || [];
-      c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
+      c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', sbId: result.sbId, storagePath: result.storagePath, addedAt: new Date().toLocaleDateString('ar-EG') });
       save(); render();
       syncCasesToSheet();
     } catch(e) {
@@ -3509,6 +3657,7 @@ function saveEditCase(id) {
   c.name = buildCaseName(c.client, c.clientRole, c.opponent, c.opponentRole);
   save(); closeModal(); render();
   syncCasesToSheet();
+  if (c._sbId) sbUpdateCase(c._sbId, c).catch(e => console.warn('⚠️ sbUpdateCase failed:', e));
 }
 
 // ─── ADD SESSION ─────────────────────────────────────────
@@ -3532,13 +3681,21 @@ function addSession() {
   const date = document.getElementById('sf-date').value;
   if (!date) { alert('اختر تاريخ الجلسة'); return; }
   const c = store.cases.find(x=>x.id===caseId);
+  let newSess = null;
   if (c) {
-    c.sessions.push({ id:Date.now(), date, time:document.getElementById('sf-time').value, desc:document.getElementById('sf-desc').value||'جلسة', status:'upcoming' });
+    newSess = { id:Date.now(), date, time:document.getElementById('sf-time').value, desc:document.getElementById('sf-desc').value||'جلسة', status:'upcoming' };
+    c.sessions.push(newSess);
     if (!c.tasks) c.tasks = [];
     c.tasks.push(...generateSessionTasks(date));
   }
   save(); closeModal(); render();
   syncSessionsToSheet();
+  if (c && newSess) {
+    sbCreateSession({ caseId: c._sbId || null, date: newSess.date, time: newSess.time, notes: newSess.desc }).then(r => {
+      if (r.success) { newSess._sbId = r.session.id; save(); }
+      else console.warn('⚠️ sbCreateSession failed:', r.error);
+    });
+  }
 }
 
 // ─── EDIT SESSION ────────────────────────────────────────
@@ -3568,6 +3725,16 @@ function saveEditSession(caseId, sessId) {
   s.status = document.getElementById('es-status').value;
   save(); closeModal(); render();
   syncSessionsToSheet();
+  // supabase-cases.js مفيهاش sbUpdateSession، فبنعمل "تحديث" بحذف القديمة
+  // وإنشاء جلسة جديدة بدالها (رقم id محلي تاني، فالـ _sbId بيتغيّر)
+  const c2 = c, s2 = s, oldSbId = s._sbId;
+  (async () => {
+    try {
+      if (oldSbId) await sbDeleteSession(oldSbId);
+      const r = await sbCreateSession({ caseId: c2._sbId || null, date: s2.date, time: s2.time, notes: s2.desc });
+      if (r.success) { s2._sbId = r.session.id; save(); }
+    } catch(e) { console.warn('⚠️ sync تعديل الجلسة فشل:', e); }
+  })();
 }
 
 // ─── EDIT FINANCE ────────────────────────────────────────
@@ -3772,9 +3939,10 @@ function handleAttachFile(event, caseId) {
   const isPdf = file.type === 'application/pdf';
 
   const uploadIt = (dataUrl) => {
-    uploadAttachmentToDrive(c, file.name, dataUrl, file.type)
+    const uploadFile = isPdf ? file : dataUrlToFile(dataUrl, file.name, file.type);
+    uploadAttachmentToDrive(c, uploadFile, file.type)
       .then(result => {
-        saveAttachment(caseId, { name: desc, type: isPdf ? 'application/pdf' : 'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
+        saveAttachment(caseId, { name: desc, type: isPdf ? 'application/pdf' : 'image', sbId: result.sbId, storagePath: result.storagePath, addedAt: new Date().toLocaleDateString('ar-EG') });
       })
       .catch(() => alert('⚠️ تعذر رفع الملف. تأكد من اتصال الإنترنت وحاول مرة أخرى.'))
       .finally(() => { statusEl.style.display = 'none'; event.target.value = ''; });
@@ -3795,21 +3963,22 @@ function handleAttachFile(event, caseId) {
   }
 }
 
-// يرفع المستند إلى Google Drive عبر Apps Script ويرجع رابط مباشر
-async function uploadAttachmentToDrive(c, filename, dataUrl, mimeType) {
-  const base64 = dataUrl.split(',')[1];
-  const result = await postForm({
-    action: 'uploadFile',
-    caseId: c.id,
-    caseName: c.name,
-    filename,
-    mimeType,
-    base64
-  }, 30000); // مهلة أطول لأن رفع الملف بياخد وقت
-  if (!result.ok || !result.data.success || !result.data.fileId) {
-    throw new Error((result.data && result.data.error) || 'upload failed');
-  }
-  return { fileId: result.data.fileId };
+// يرفع المستند إلى تخزين Supabase (bucket: attachments) ويرجع id السطر +
+// المسار الداخلي (يُستخدم بعدين لجلب رابط مؤقت آمن وقت العرض)
+async function uploadAttachmentToDrive(c, file, mimeType) {
+  const result = await sbUploadAttachment(c._sbId || c.id, file, mimeType);
+  if (!result.success) throw new Error(result.error || 'upload failed');
+  return { sbId: result.attachment.id, storagePath: result.attachment.storage_path };
+}
+
+// بيحوّل dataURL (مثلاً من ضغط صورة) لملف File حقيقي عشان نرفعه كـ Blob
+// لـ Supabase Storage بدل ما نحول لـ base64 (sbUploadAttachment بتاخد File/Blob)
+function dataUrlToFile(dataUrl, filename, mimeType) {
+  const arr = dataUrl.split(',');
+  const bstr = atob(arr[1]);
+  const u8arr = new Uint8Array(bstr.length);
+  for (let i = 0; i < bstr.length; i++) u8arr[i] = bstr.charCodeAt(i);
+  return new File([u8arr], filename, { type: mimeType });
 }
 
 function compressImage(file, maxWidth, quality) {
@@ -3853,9 +4022,11 @@ function deleteAttachment(caseId, idx) {
   if (!confirm('حذف هذا المستند؟')) return;
   const c = store.cases.find(x=>x.id===caseId);
   if (!c || !c.attachments) return;
+  const att = c.attachments[idx];
   c.attachments.splice(idx, 1);
   save(); closeModal(); openCase(caseId);
   syncCasesToSheet();
+  if (att && att.sbId) sbDeleteAttachment(att.sbId, att.storagePath).catch(e => console.warn('⚠️ sbDeleteAttachment failed:', e));
 }
 
 async function viewAttachment(caseId, idx) {
@@ -3866,8 +4037,8 @@ async function viewAttachment(caseId, idx) {
   // مرفقات قديمة كانت رابط Drive عام (من قبل بند #6) — لسه بتفتح زي ما هي
   if (att.url) { window.open(att.url, '_blank'); return; }
 
-  // مستندات قديمة جدًا كانت متخزنة محليًا كـ dataUrl (قبل ربط Google Drive خالص)
-  if (att.dataUrl && !att.fileId) {
+  // مستندات قديمة جدًا كانت متخزنة محليًا كـ dataUrl (قبل ربط التخزين السحابي خالص)
+  if (att.dataUrl && !att.storagePath) {
     const w = window.open('', '_blank');
     if (!w) { alert('من فضلك اسمح للتطبيق بفتح نوافذ جديدة'); return; }
     if (att.type === 'application/pdf') {
@@ -3881,37 +4052,32 @@ async function viewAttachment(caseId, idx) {
     return;
   }
 
-  // 🔐 مرفق خاص (بند #6): نجيب محتواه عن طريق endpoint مقفول بالتوكن، مش رابط عام
-  if (!att.fileId) { alert('⚠️ تعذر العثور على الملف'); return; }
+  // 🔐 مرفق خاص: نجيب رابط مؤقت آمن (Signed URL) من Supabase Storage بدل
+  // ما نخزّن/نجيب base64 كامل عبر الباك إند القديم
+  if (!att.storagePath) { alert('⚠️ تعذر العثور على الملف'); return; }
   const w = window.open('', '_blank'); // نفتح النافذة فورًا (قبل أي await) عشان المتصفح متحجبهاش كـ popup
   if (!w) { alert('من فضلك اسمح للتطبيق بفتح نوافذ جديدة'); return; }
   w.document.write('<body style="margin:0;background:#111;color:#ccc;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh">⏳ جاري تحميل المستند...</body>');
   w.document.close();
   try {
-    const result = await postForm({ action: 'getAttachment', fileId: att.fileId }, 30000);
-    if (!result.ok || !result.data.success) {
-      w.document.body.innerHTML = '⚠️ تعذر تحميل المستند: ' + ((result.data && result.data.error) || 'خطأ غير معروف');
+    const result = await sbGetAttachmentUrl(att.storagePath);
+    if (!result.success) {
+      w.document.body.innerHTML = '⚠️ تعذر تحميل المستند: ' + (result.error || 'خطأ غير معروف');
       return;
     }
-    const d = result.data;
-    const byteChars = atob(d.base64);
-    const bytes = new Uint8Array(byteChars.length);
-    for (let i = 0; i < byteChars.length; i++) bytes[i] = byteChars.charCodeAt(i);
-    const blob = new Blob([bytes], { type: d.mimeType || 'application/octet-stream' });
-    const blobUrl = URL.createObjectURL(blob);
-    if (w.closed) { URL.revokeObjectURL(blobUrl); return; }
-    if ((d.mimeType || '').includes('pdf')) {
+    if (w.closed) return;
+    if ((att.type || '').includes('pdf')) {
       w.document.body.innerHTML = '';
       w.document.body.style.margin = '0';
       const iframe = w.document.createElement('iframe');
-      iframe.src = blobUrl;
+      iframe.src = result.url;
       iframe.style.cssText = 'width:100vw;height:100vh;border:none';
       w.document.body.appendChild(iframe);
     } else {
       w.document.body.innerHTML = '';
       w.document.body.style.cssText = 'margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh';
       const img = w.document.createElement('img');
-      img.src = blobUrl;
+      img.src = result.url;
       img.style.cssText = 'max-width:100%;max-height:100vh';
       w.document.body.appendChild(img);
     }
@@ -3933,10 +4099,12 @@ function recordPayment(id) {
 
 function deleteCase(id) {
   if (!confirm('حذف هذه القضية نهائياً؟')) return;
+  const c = store.cases.find(x=>x.id===id);
   store.cases = store.cases.filter(c=>c.id!==id);
   save(); closeModal(); render();
   syncCasesToSheet();
   syncSessionsToSheet();
+  if (c && c._sbId) sbDeleteCase(c._sbId).catch(e => console.warn('⚠️ sbDeleteCase failed:', e));
 }
 
 // ─── البحث الشامل ─────────────────────────────────────────
@@ -4045,13 +4213,34 @@ async function showAdminStatsDashboard() {
       <div class="fg"><label>كلمة السر الجديدة</label><input id="admin-rp-pass" type="text" placeholder="كلمة سر جديدة"/></div>
       <button class="bsave" style="width:100%" onclick="adminResetLawyerPassword()">🔑 إعادة تعيين كلمة السر</button>
     </div>
+    <div class="sct" style="margin-top:20px">تغيير باقة/اشتراك محامٍ</div>
+    <div class="card" style="padding:14px">
+      <div class="fg"><label>رقم هاتف المحامي</label><input id="admin-plan-phone" type="tel" placeholder="01xxxxxxxxx"/></div>
+      <div class="fg"><label>الباقة الجديدة</label>
+        <select id="admin-plan-select">
+          <option value="trial">تجربة مجانية</option>
+          <option value="basic">ابتدائي</option>
+          <option value="pro">استئناف</option>
+          <option value="elite">نقض</option>
+        </select>
+      </div>
+      <div class="fg"><label>عدد أيام الاشتراك</label><input id="admin-plan-days" type="number" value="30"/></div>
+      <button class="bsave" style="width:100%" onclick="adminSetLawyerPlan()">💳 تفعيل الباقة</button>
+    </div>
+    <div class="sct" style="margin-top:20px">منح رصيد إضافي (بوستات/مقالات + أسئلة باحث قانوني)</div>
+    <div class="card" style="padding:14px">
+      <div class="fg"><label>رقم هاتف المحامي</label><input id="admin-extra-phone" type="tel" placeholder="01xxxxxxxxx"/></div>
+      <div class="fg"><label>رصيد إضافي (بوستات/مقالات)</label><input id="admin-extra-ai" type="number" value="0"/></div>
+      <div class="fg"><label>رصيد إضافي (أسئلة الباحث القانوني)</label><input id="admin-extra-legal" type="number" value="0"/></div>
+      <button class="bsave" style="width:100%" onclick="adminGrantExtraCredit()">➕ منح الرصيد</button>
+    </div>
     <div class="br"><button class="bcan" style="width:100%" onclick="closeModal()">إغلاق</button></div>`);
 
   try {
-    const data = await jsonpGet({ action: 'getAdminStats', adminKey });
+    const data = await sbGetAdminStats(adminKey);
     if (data.error) {
       document.getElementById('admin-stats-body').innerHTML = `<div style="color:var(--err);text-align:center;padding:20px 0">⚠️ ${data.error}</div>`;
-      if (/مصرح/.test(data.error)) setAdminKey(''); // مفتاح غلط — نمسحه عشان يتسأل تاني المرة الجاية
+      if (/مصرح|صحيح/.test(data.error)) setAdminKey(''); // مفتاح غلط — نمسحه عشان يتسأل تاني المرة الجاية
       return;
     }
     document.getElementById('admin-stats-body').innerHTML = buildAdminStatsHTML(data);
@@ -4069,10 +4258,49 @@ async function adminResetLawyerPassword() {
   const adminKey = getAdminKey();
   if (!adminKey) { alert('مفيش مفتاح سري محفوظ'); return; }
   try {
-    const data = await jsonpGet({ action: 'adminResetPassword', adminKey, targetPhone, newPassword });
+    const data = await sbAdminResetPassword(adminKey, targetPhone, newPassword);
     if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة')); return; }
     alert('✅ تم تغيير كلمة السر بنجاح. قول للمحامي يسجل دخول بيها.');
     passEl.value = '';
+  } catch(e) {
+    alert('⚠️ تعذر الاتصال. حاول تاني.');
+  }
+}
+
+async function adminSetLawyerPlan() {
+  const phoneEl = document.getElementById('admin-plan-phone');
+  const planEl = document.getElementById('admin-plan-select');
+  const daysEl = document.getElementById('admin-plan-days');
+  const targetPhone = phoneEl.value.trim();
+  const plan = planEl.value;
+  const days = parseInt(daysEl.value, 10) || 30;
+  if (!targetPhone) { alert('ادخل رقم هاتف المحامي'); return; }
+  const adminKey = getAdminKey();
+  if (!adminKey) { alert('مفيش مفتاح سري محفوظ'); return; }
+  try {
+    const data = await sbAdminSetPlan(adminKey, targetPhone, plan, days);
+    if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة')); return; }
+    alert('✅ تم تفعيل الباقة. المحامي هيشوفها أول ما يفتح التطبيق أو يعمل تحديث.');
+  } catch(e) {
+    alert('⚠️ تعذر الاتصال. حاول تاني.');
+  }
+}
+
+async function adminGrantExtraCredit() {
+  const phoneEl = document.getElementById('admin-extra-phone');
+  const aiEl = document.getElementById('admin-extra-ai');
+  const legalEl = document.getElementById('admin-extra-legal');
+  const targetPhone = phoneEl.value.trim();
+  const extraAi = parseInt(aiEl.value, 10) || 0;
+  const extraLegal = parseInt(legalEl.value, 10) || 0;
+  if (!targetPhone) { alert('ادخل رقم هاتف المحامي'); return; }
+  if (!extraAi && !extraLegal) { alert('ادخل رصيد أكبر من صفر في خانة واحدة على الأقل'); return; }
+  const adminKey = getAdminKey();
+  if (!adminKey) { alert('مفيش مفتاح سري محفوظ'); return; }
+  try {
+    const data = await sbAdminGrantExtra(adminKey, targetPhone, extraAi, extraLegal);
+    if (!data.success) { alert('⚠️ ' + (data.error || 'حصلت مشكلة')); return; }
+    alert('✅ تم منح الرصيد الإضافي. المحامي هيشوفه أول ما يفتح التطبيق أو يعمل تحديث.');
   } catch(e) {
     alert('⚠️ تعذر الاتصال. حاول تاني.');
   }
