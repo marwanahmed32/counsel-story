@@ -1249,7 +1249,31 @@ function checkOnboard() {
     showOnboard();
     checkSupabaseSessionOnLoad(); // لو راجعين من ريدايركت تسجيل دخول جوجل
   } else {
-    initApp();
+    ensureLiveSupabaseSessionThenInit();
+  }
+}
+
+// ⚠️ وجود store.profile محليًا مش معناه إن جلسة سوبابيز لسه شغالة (التوكن
+// بينتهي لوحده بعد فترة). قبل ما نفتح التطبيق، نتأكد إن فيه جلسة حقيقية،
+// ولو مفيش ومعانا رقم/باسورد محفوظين، نعمل تسجيل دخول صامت في الخلفية
+// بدل ما المستخدم يفاجأ إن كل حاجة بيضيفها مش بتتحفظ فعليًا على السيرفر.
+async function ensureLiveSupabaseSessionThenInit() {
+  initApp(); // نفتح التطبيق فورًا (تجربة استخدام سريعة، من غير ما نستنى الشبكة)
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    if (session) return; // الجلسة لسه شغالة، تمام
+    if (store.profile?.phone && store.profile?.password) {
+      const r = await sbLogin(store.profile.phone, store.profile.password);
+      if (!r.success) throw new Error(r.error || 'silent login failed');
+    } else {
+      throw new Error('no cached credentials for silent re-login');
+    }
+  } catch (e) {
+    console.warn('⚠️ تعذر تجديد جلسة سوبابيز تلقائيًا:', e);
+    alert('⚠️ انتهت جلسة دخولك. سجّل الدخول من جديد عشان تضمن حفظ أي تعديل جديد على السيرفر.');
+    store.profile = null; store.subscription = null; store.cases = [];
+    save();
+    location.reload();
   }
 }
 
