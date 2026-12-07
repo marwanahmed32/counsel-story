@@ -391,7 +391,7 @@ let currentOfficeId = null;
 let currentUserRole = null;
 
 // ─── قاعدة بيانات المشتركين (Google Sheets) ────────────────
-const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbytoJ0vHjhna-P5MSaoJ6CIbDCvPpgcEu6yXkc5vmEt8gSaKAbpB9aIQwtwQepLu-Sk/exec";
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycby35ugfC7jfSNmr3evxHUTEPxUXGvSXMwbLOKrbjR6BEzirUAyIZu7OJmtHF3dEUCGU/exec";
 const GOOGLE_CLIENT_ID = "369532043854-t2fr788td26aph5okj4m8g09gtn60orr.apps.googleusercontent.com";
 
 function initSubscriberDb() {}
@@ -684,9 +684,25 @@ function syncSessionsToSheet() {
 }
 
 // كل ما يفتح التطبيق (أو يعمل تحديث يدوي): يسحب الخطة والرصيد الإضافي
+let _aiChatsSyncedOnce = false;
+// بيجيب محادثات الباحث القانوني المحفوظة على السيرفر ويدمجها محليًا — بيحصل
+// مرة واحدة بس لكل جلسة فتح (مش كل مزامنة) عشان متكتبش فوق تعديل لسه ما اتحفظش.
+async function syncAiChatsFromServer() {
+  if (_aiChatsSyncedOnce) return;
+  _aiChatsSyncedOnce = true;
+  try {
+    const data = await jsonpGet({ action: 'getAiChats', t: Date.now() });
+    if (data && data.success && data.chats) {
+      store.legalChats = Object.assign({}, data.chats, store.legalChats || {});
+      save();
+    }
+  } catch(e) { /* مش حرج — المحادثة المحلية تفضل شغالة لحد ما ينجح المزامنة لاحقًا */ }
+}
+
 async function syncSubscriberRecord() {
   if (!store.profile?.phone) return;
   if (!store.subscription) { initSubscription(); save(); }
+  syncAiChatsFromServer();
 
   // نجرب fetch العادي الأول (أسرع وأموثق)، ولو فشل نجرب JSONP
   let data = null;
@@ -1690,14 +1706,19 @@ const CASE_ROLES = ['مدعي','مدعى عليه','مستأنف','مستأنف 
 // رابط الـ Worker بتاعك على Cloudflare — غيّره بعد النشر لو الرابط مختلف
 const AI_WORKER_URL = 'https://counsel.maroooahmedddhh.workers.dev/';
 
-async function callAI(promptText, maxTokens = 800) {
+async function callAI(promptText, maxTokens = 3000, contentBlocks = null) {
   const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('انتهت مهلة الاتصال — تأكد من الإنترنت وحاول مرة أخرى')), 45000)
+    setTimeout(() => reject(new Error('انتهت مهلة الاتصال — تأكد من الإنترنت وحاول مرة أخرى')), 60000)
   );
+  // لو عندنا content blocks (نص + مستند/صورة) ابعتها بدل النص العادي، عشان
+  // المساعد "يقرا" المستند فعليًا مش بس اسمه.
+  const body = contentBlocks
+    ? { content: contentBlocks, maxTokens: maxTokens }
+    : { prompt: promptText, maxTokens: maxTokens };
   const req = fetch(AI_WORKER_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt: promptText, maxTokens: maxTokens })
+    body: JSON.stringify(body)
   }).then(async resp => {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'خطأ من الخادم');
@@ -1766,6 +1787,19 @@ function switchLegalChatCase(caseId) {
   showAIAssistant(caseId);
 }
 
+// 📄 المستند اللي اتحط في الذاكرة عشان المساعد "يقراه" فعليًا في نفس الجلسة
+// (مش بيتبعت/يتخزن على السيرفر — بس محلي في المتصفح طول ما الشات مفتوح)
+let aiDocCache = {}; // { [chatKey]: {base64, mimeType, filename, tooLong} }
+
+// بيحسب عدد صفحات الـ PDF تقريبيًا (heuristic بسيط، مش دقيق 100%)
+function estimatePdfPageCount(base64) {
+  try {
+    const raw = atob(base64);
+    const m = raw.match(/\/Type\s*\/Page(?!s)/g);
+    return m ? m.length : null;
+  } catch(e) { return null; }
+}
+
 // ─── إرفاق مستند من داخل الشات (لازم تكون القضية محددة عشان يترفع عليها) ──
 async function attachDocToChat(file) {
   if (!file) return;
@@ -1780,12 +1814,33 @@ async function attachDocToChat(file) {
   try {
     const isPdf = file.type === 'application/pdf';
     const dataUrl = isPdf ? await fileToDataUrl(file) : await compressImage(file, 1400, 0.8);
-    const result = await uploadAttachmentToDrive(c, file.name, dataUrl, isPdf?'application/pdf':'image/jpeg');
+    const base64 = dataUrl.split(',')[1];
+    const mimeType = isPdf ? 'application/pdf' : (file.type || 'image/jpeg');
+
+    const result = await uploadAttachmentToDrive(c, file.name, dataUrl, mimeType);
     if (!c.attachments) c.attachments = [];
     c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
     save(); syncCasesToSheet();
+
+    const chatKey = currentLegalCaseId || 'general';
+    let note;
+    if (isPdf) {
+      const pages = estimatePdfPageCount(base64);
+      const tooLong = pages !== null && pages > 5;
+      if (tooLong) {
+        aiDocCache[chatKey] = null;
+        note = `✅ تم إرفاق المستند "${file.name}" بالقضية. المستند ده ${pages} صفحة تقريبًا — أكتر من الحد المسموح (5 صفحات) إني أقراه كامل، فهقدر أساعدك بس لو لخّصتلي أهم نقطه في رسالتك.`;
+      } else {
+        aiDocCache[chatKey] = { base64, mimeType, filename: file.name };
+        note = `✅ تم إرفاق المستند "${file.name}" (${pages ? pages + ' صفحة تقريبًا' : 'PDF'}) — قريته وجاهز أجاوبك على أي سؤال عنه دلوقتي.`;
+      }
+    } else {
+      aiDocCache[chatKey] = { base64, mimeType, filename: file.name };
+      note = `✅ تم إرفاق الصورة "${file.name}" — جاهز أجاوبك على أي سؤال عنها دلوقتي.`;
+    }
+
     aiChatHistory = aiChatHistory.filter(m=>!m.loading);
-    aiChatHistory.push({role:'ai', text:`✅ تم إرفاق المستند "${file.name}" بقضية "${c.name}". تقدر تسألني عنه دلوقتي (مثلاً: "لخّصلي المستند اللي رفعته").`});
+    aiChatHistory.push({role:'ai', text: note});
     saveLegalChat();
   } catch(e) {
     aiChatHistory = aiChatHistory.filter(m=>!m.loading);
@@ -1804,9 +1859,15 @@ function fileToDataUrl(file) {
 }
 
 function saveLegalChat() {
+  const chatKey = currentLegalCaseId || 'general';
   const chats = legalChatsStore();
-  chats[currentLegalCaseId || 'general'] = aiChatHistory;
+  chats[chatKey] = aiChatHistory;
   save();
+  // نحفظها كمان على السيرفر (زي ChatGPT) عشان تفضل موجودة حتى لو اتغيّر
+  // الجهاز أو اتمسحت بيانات المتصفح. بنشيل علامة "loading" ومنبعتش أي
+  // base64 (المستندات بتتبعت مؤقتًا بس وقت السؤال، مش بتتخزن في سجل الشات).
+  const cleanMessages = aiChatHistory.filter(m => !m.loading).map(m => ({ role: m.role, text: m.text }));
+  postForm({ action: 'saveAiChat', chatKey, messages: cleanMessages }, 15000).catch(() => {});
 }
 
 // ─── إدخال صوتي (Web Speech API) ────────────────────────────
@@ -1854,27 +1915,39 @@ async function sendAIChat(preset) {
   renderChatMsgs();
 
   const c = store.cases.find(x=>x.id===currentLegalCaseId);
+  const chatKey = currentLegalCaseId || 'general';
+  const cachedDoc = aiDocCache[chatKey];
   let caseContext = 'لا توجد قضية محددة لهذه المحادثة.';
   if (c) {
     const attNames = (c.attachments||[]).map(a=>a.name).join('، ') || 'لا توجد مستندات مرفقة';
-    caseContext = `القضية المحددة لهذه المحادثة: "${c.name}" — النوع: ${c.type} — الحالة: ${c.status} — العميل: ${c.client} — الخصم: ${c.opponent||'غير محدد'} — المحكمة: ${c.court||'غير محددة'} — رقم القضية: ${c.caseNum||'غير محدد'}.\nالمستندات المرفقة بالقضية (بالاسم فقط، من غير محتوى): ${attNames}`;
+    caseContext = `القضية المحددة لهذه المحادثة: "${c.name}" — النوع: ${c.type} — الحالة: ${c.status} — العميل: ${c.client} — الخصم: ${c.opponent||'غير محدد'} — المحكمة: ${c.court||'غير محددة'} — رقم القضية: ${c.caseNum||'غير محدد'}.\nالمستندات المرفقة بالقضية: ${attNames}${cachedDoc ? ` (آخر مستند مرفق "${cachedDoc.filename}" متاح لك تقرا محتواه كامل في هذه الرسالة)` : ' (بالاسم فقط، من غير محتوى، إلا لو اتبعتلك كـ مرفق في هذه الرسالة)'}`;
   }
 
   const historyText = aiChatHistory.filter(m=>!m.loading).slice(-10).map(m=>`${m.role==='user'?'المحامي':'المساعد'}: ${m.text}`).join('\n');
 
   const prompt = `أنت مساعد قانوني ذكي متخصص في القانون المصري، تساعد محامياً مصرياً في عمله اليومي. مهامك تشمل: تلخيص قضايا، اقتراح دفوع قانونية، صياغة أولية لمذكرات وإنذارات وعقود، توضيح مواعيد الاستئناف والطعن وسقوط المواعيد القانونية، والإشارة العامة لمبادئ قانونية معروفة.
 تنبيه مهم: أنت أداة مساعدة وليست بديلاً عن المراجعة القانونية الدقيقة من المحامي نفسه، فلا تجزم بأرقام أحكام نقض أو مواد قانونية إلا لو كنت متأكداً، وانصح بالمراجعة عند الشك.
-ملحوظة: لو المحامي سأل عن محتوى مستند مرفق، وضّح له إنك تقدر تشوف اسم المستند بس مش محتواه الكامل حاليًا، واطلب منه يلخصلك أهم نقاطه في رسالته عشان تقدر تساعده بدقة.
 
 ${caseContext}
 
 سياق المحادثة السابق:
 ${historyText}
 
-اكتب رداً عملياً ومباشراً بالعربية الفصحى، منظم بنقاط لو الموضوع يحتاج ذلك.`;
+سؤال المحامي الحالي: ${text}
+
+اكتب رداً عمليًا ومباشرًا وكاملاً بالعربية الفصحى (من غير اختصار مُخلّ بالمعنى)، منظم بنقاط لو الموضوع يحتاج ذلك.`;
+
+  // لو فيه مستند متاح في الذاكرة لنفس المحادثة، ابعته مع السؤال عشان يتقرا فعليًا
+  let contentBlocks = null;
+  if (cachedDoc) {
+    const docBlock = cachedDoc.mimeType === 'application/pdf'
+      ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: cachedDoc.base64 } }
+      : { type: 'image', source: { type: 'base64', media_type: cachedDoc.mimeType, data: cachedDoc.base64 } };
+    contentBlocks = [docBlock, { type: 'text', text: prompt }];
+  }
 
   try {
-    const reply = await callAI(prompt, 1200);
+    const reply = await callAI(prompt, 3500, contentBlocks);
     aiChatHistory = aiChatHistory.filter(m=>!m.loading);
     aiChatHistory.push({role:'ai', text: reply});
   } catch(e) {
