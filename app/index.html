@@ -391,7 +391,7 @@ let currentOfficeId = null;
 let currentUserRole = null;
 
 // ─── قاعدة بيانات المشتركين (Google Sheets) ────────────────
-const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxrjE9g7J7fu6tzqbbXX2HhAyHvxyAC8RqTplEwyGAqvUaZA8KuI80SSt9Opqqsg1bf/exec";
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbytoJ0vHjhna-P5MSaoJ6CIbDCvPpgcEu6yXkc5vmEt8gSaKAbpB9aIQwtwQepLu-Sk/exec";
 const GOOGLE_CLIENT_ID = "369532043854-t2fr788td26aph5okj4m8g09gtn60orr.apps.googleusercontent.com";
 
 function initSubscriberDb() {}
@@ -615,7 +615,7 @@ function syncCasesToSheet() {
       totalFee: c.totalFee || 0,
       paid: c.paid || 0,
       notes: c.notes || '',
-      attachments: (c.attachments || []).filter(a=>a.url).map(a => ({ name:a.name, url:a.url, thumbUrl:a.thumbUrl||'' })),
+      attachments: (c.attachments || []).filter(a=>a.fileId).map(a => ({ name:a.name, type:a.type, fileId:a.fileId, addedAt:a.addedAt })),
       adminTasks: (c.adminTasks || [])
     }));
     const casesJson = JSON.stringify(summary);
@@ -1782,7 +1782,7 @@ async function attachDocToChat(file) {
     const dataUrl = isPdf ? await fileToDataUrl(file) : await compressImage(file, 1400, 0.8);
     const result = await uploadAttachmentToDrive(c, file.name, dataUrl, isPdf?'application/pdf':'image/jpeg');
     if (!c.attachments) c.attachments = [];
-    c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', url: result.url, thumbUrl: result.thumbUrl, addedAt: new Date().toLocaleDateString('ar-EG') });
+    c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
     save(); syncCasesToSheet();
     aiChatHistory = aiChatHistory.filter(m=>!m.loading);
     aiChatHistory.push({role:'ai', text:`✅ تم إرفاق المستند "${file.name}" بقضية "${c.name}". تقدر تسألني عنه دلوقتي (مثلاً: "لخّصلي المستند اللي رفعته").`});
@@ -3104,13 +3104,13 @@ function caseCardHTML(c, showDel=false) {
   return `<div class="cc ${c.status}" id="cc-${c.id}" style="position:relative">
     <div class="cc-body" onclick="openCase(${c.id})" style="flex:1">
       <div class="cc-top">
-        <div class="cc-name">${c.name}</div>
+        <div class="cc-name">${escapeHtml(c.name)}</div>
         <span class="badge ${c.status==='active'?'ba':c.status==='pending'?'bp':c.status==='new'?'bn':'bc'}">${statusLabel(c.status)}</span>
       </div>
       <div class="cc-meta">
-        <span>👤 الموكل: ${c.client}${c.clientRole?' ('+c.clientRole+')':''}</span>
+        <span>👤 الموكل: ${escapeHtml(c.client)}${c.clientRole?' ('+escapeHtml(c.clientRole)+')':''}</span>
         <span>⚖️ ${c.type}</span>
-        ${c.opponent?`<span>⚔️ الخصم: ${c.opponent}${c.opponentRole?' ('+c.opponentRole+')':''}</span>`:''}
+        ${c.opponent?`<span>⚔️ الخصم: ${escapeHtml(c.opponent)}${c.opponentRole?' ('+escapeHtml(c.opponentRole)+')':''}</span>`:''}
         ${c.court?`<span>🏛 ${c.court}</span>`:''}
       </div>
       <div class="cc-bot">
@@ -3198,7 +3198,7 @@ function renderFinance() {
     const p = c.totalFee ? Math.round(c.paid/c.totalFee*100) : 0;
     html += `<div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px">
-        <div class="ct" style="margin:0">${c.name}</div>
+        <div class="ct" style="margin:0">${escapeHtml(c.name)}</div>
         <button class="edit-btn" onclick="editFinance(${c.id})">✏️ تعديل</button>
       </div>
       <div class="fr"><span class="fl">إجمالي الأتعاب</span><span class="ft">${c.totalFee.toLocaleString()} ج</span></div>
@@ -3349,7 +3349,7 @@ async function uploadInitialAttachments(caseId, fileList) {
         : await compressImage(file, 1400, 0.8);
       const result = await uploadAttachmentToDrive(c, file.name, dataUrl, file.type);
       c.attachments = c.attachments || [];
-      c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', url: result.url, thumbUrl: result.thumbUrl, addedAt: new Date().toLocaleDateString('ar-EG') });
+      c.attachments.push({ name: file.name.split('.')[0], type: isPdf?'application/pdf':'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
       save(); render();
       syncCasesToSheet();
     } catch(e) {
@@ -3420,7 +3420,7 @@ function showAddSession(preselect) {
   const preC = store.cases.find(x=>x.id===preselect) || store.cases[0];
   mset(`<div class="mh"></div><h2>📅 جلسة جديدة</h2>
     <div class="fg"><label>القضية *</label>
-      <select id="sf-case">${store.cases.map(c=>`<option value="${c.id}" ${c.id==preselect?'selected':''}>${c.name}</option>`).join('')}</select>
+      <select id="sf-case">${store.cases.map(c=>`<option value="${c.id}" ${c.id==preselect?'selected':''}>${escapeHtml(c.name)}</option>`).join('')}</select>
     </div>
     <div class="fr2">
       <div class="fg"><label>التاريخ *</label><input id="sf-date" type="date"/></div>
@@ -3538,14 +3538,14 @@ function openCase(id) {
     ${c.phone?`<button class="wa-btn" style="margin-bottom:9px" onclick="sendWhatsAppGeneral(${c.id})">📲 مراسلة العميل على واتساب</button>`:''}
     <div class="card" style="margin-bottom:9px">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;font-size:13px">
-        <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">الموكل</div><div style="font-weight:700">${c.client}${c.clientRole?' ('+c.clientRole+')':''}</div></div>
-        <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">الخصم</div><div style="font-weight:700">${c.opponent?c.opponent+(c.opponentRole?' ('+c.opponentRole+')':''):'—'}</div></div>
+        <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">الموكل</div><div style="font-weight:700">${escapeHtml(c.client)}${c.clientRole?' ('+escapeHtml(c.clientRole)+')':''}</div></div>
+        <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">الخصم</div><div style="font-weight:700">${c.opponent?escapeHtml(c.opponent)+(c.opponentRole?' ('+escapeHtml(c.opponentRole)+')':''):'—'}</div></div>
         <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">النوع</div><div style="font-weight:700">${c.type}</div></div>
         <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">المحكمة</div><div style="font-weight:700">${c.court||'—'}</div></div>
         <div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">رقم القضية</div><div style="font-weight:700">${c.caseNum||'—'}</div></div>
         ${c.phone?`<div><div style="color:var(--tm);font-size:11px;margin-bottom:2px">الهاتف</div><div style="font-weight:700">${c.phone}</div></div>`:''}
       </div>
-      ${c.notes?`<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--br);font-size:12px;color:var(--tm)">${c.notes}</div>`:''}
+      ${c.notes?`<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--br);font-size:12px;color:var(--tm)">${escapeHtml(c.notes)}</div>`:''}
     </div>
     <div class="card" style="margin-bottom:9px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
@@ -3642,14 +3642,19 @@ function deleteAdminTask(caseId, taskId) {
 // ─── مرفقات القضية (صور ومستندات) ────────────────────────
 function attachThumbHTML(caseId, att, idx) {
   const isPdf = att.type === 'application/pdf';
-  const imgSrc = att.thumbUrl || att.dataUrl || '';
+  // 🔐 المرفقات بقت خاصة (مش روابط Drive عامة)، فمفيش thumbnail نجيبه من غير
+  // ما نفتح الملف فعليًا (عن طريق التوكن). هنا بس أيقونة، والمحتوى الحقيقي
+  // بيتجاب وقت الفتح الفعلي (viewAttachment).
+  const imgSrc = att.dataUrl || ''; // دعم المرفقات القديمة المتخزنة محليًا بس
   return `<div style="position:relative">
     <div onclick="viewAttachment(${caseId},${idx})" style="cursor:pointer;background:var(--bg3);border:1px solid var(--br);border-radius:10px;overflow:hidden;aspect-ratio:1;display:flex;align-items:center;justify-content:center">
       ${isPdf
         ? `<div style="text-align:center;color:var(--gold);font-size:11px;padding:6px"><div style="font-size:26px">📄</div>PDF</div>`
-        : `<img src="${imgSrc}" style="width:100%;height:100%;object-fit:cover" onerror="this.style.display='none'"/>`}
+        : (imgSrc
+            ? `<img src="${imgSrc}" style="width:100%;height:100%;object-fit:cover" onerror="this.style.display='none'"/>`
+            : `<div style="text-align:center;color:var(--gold);font-size:11px;padding:6px"><div style="font-size:26px">🖼️</div>صورة</div>`)}
     </div>
-    <div style="font-size:10px;color:var(--tm);margin-top:3px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${att.name||'مستند'}</div>
+    <div style="font-size:10px;color:var(--tm);margin-top:3px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(att.name||'مستند')}</div>
     <button onclick="event.stopPropagation();deleteAttachment(${caseId},${idx})" style="position:absolute;top:3px;left:3px;background:rgba(0,0,0,.65);border:none;color:var(--err);border-radius:6px;width:22px;height:22px;font-size:12px;cursor:pointer;line-height:1">✕</button>
   </div>`;
 }
@@ -3672,7 +3677,7 @@ function handleAttachFile(event, caseId) {
   const uploadIt = (dataUrl) => {
     uploadAttachmentToDrive(c, file.name, dataUrl, file.type)
       .then(result => {
-        saveAttachment(caseId, { name: desc, type: isPdf ? 'application/pdf' : 'image', url: result.url, thumbUrl: result.thumbUrl, addedAt: new Date().toLocaleDateString('ar-EG') });
+        saveAttachment(caseId, { name: desc, type: isPdf ? 'application/pdf' : 'image', fileId: result.fileId, addedAt: new Date().toLocaleDateString('ar-EG') });
       })
       .catch(() => alert('⚠️ تعذر رفع الملف. تأكد من اتصال الإنترنت وحاول مرة أخرى.'))
       .finally(() => { statusEl.style.display = 'none'; event.target.value = ''; });
@@ -3698,17 +3703,16 @@ async function uploadAttachmentToDrive(c, filename, dataUrl, mimeType) {
   const base64 = dataUrl.split(',')[1];
   const result = await postForm({
     action: 'uploadFile',
-    phone: store.profile?.phone || '',
     caseId: c.id,
     caseName: c.name,
     filename,
     mimeType,
     base64
   }, 30000); // مهلة أطول لأن رفع الملف بياخد وقت
-  if (!result.ok || !result.data.success || !result.data.url) {
+  if (!result.ok || !result.data.success || !result.data.fileId) {
     throw new Error((result.data && result.data.error) || 'upload failed');
   }
-  return { url: result.data.url, thumbUrl: result.data.thumbUrl };
+  return { fileId: result.data.fileId };
 }
 
 function compressImage(file, maxWidth, quality) {
@@ -3757,22 +3761,66 @@ function deleteAttachment(caseId, idx) {
   syncCasesToSheet();
 }
 
-function viewAttachment(caseId, idx) {
+async function viewAttachment(caseId, idx) {
   const c = store.cases.find(x=>x.id===caseId);
   const att = c?.attachments?.[idx];
   if (!att) return;
+
+  // مرفقات قديمة كانت رابط Drive عام (من قبل بند #6) — لسه بتفتح زي ما هي
   if (att.url) { window.open(att.url, '_blank'); return; }
-  // مستندات قديمة كانت متخزنة محليًا كـ dataUrl (قبل ربط Google Drive)
-  const w = window.open('', '_blank');
-  if (!w) { alert('من فضلك اسمح للتطبيق بفتح نوافذ جديدة'); return; }
-  if (att.type === 'application/pdf') {
-    w.document.write(`<iframe src="${att.dataUrl}" style="width:100vw;height:100vh;border:none"></iframe>`);
-  } else {
-    w.document.write(`<body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh">
-      <img src="${att.dataUrl}" style="max-width:100%;max-height:100vh"/>
-    </body>`);
+
+  // مستندات قديمة جدًا كانت متخزنة محليًا كـ dataUrl (قبل ربط Google Drive خالص)
+  if (att.dataUrl && !att.fileId) {
+    const w = window.open('', '_blank');
+    if (!w) { alert('من فضلك اسمح للتطبيق بفتح نوافذ جديدة'); return; }
+    if (att.type === 'application/pdf') {
+      w.document.write(`<iframe src="${att.dataUrl}" style="width:100vw;height:100vh;border:none"></iframe>`);
+    } else {
+      w.document.write(`<body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh">
+        <img src="${att.dataUrl}" style="max-width:100%;max-height:100vh"/>
+      </body>`);
+    }
+    w.document.close();
+    return;
   }
+
+  // 🔐 مرفق خاص (بند #6): نجيب محتواه عن طريق endpoint مقفول بالتوكن، مش رابط عام
+  if (!att.fileId) { alert('⚠️ تعذر العثور على الملف'); return; }
+  const w = window.open('', '_blank'); // نفتح النافذة فورًا (قبل أي await) عشان المتصفح متحجبهاش كـ popup
+  if (!w) { alert('من فضلك اسمح للتطبيق بفتح نوافذ جديدة'); return; }
+  w.document.write('<body style="margin:0;background:#111;color:#ccc;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh">⏳ جاري تحميل المستند...</body>');
   w.document.close();
+  try {
+    const result = await postForm({ action: 'getAttachment', fileId: att.fileId }, 30000);
+    if (!result.ok || !result.data.success) {
+      w.document.body.innerHTML = '⚠️ تعذر تحميل المستند: ' + ((result.data && result.data.error) || 'خطأ غير معروف');
+      return;
+    }
+    const d = result.data;
+    const byteChars = atob(d.base64);
+    const bytes = new Uint8Array(byteChars.length);
+    for (let i = 0; i < byteChars.length; i++) bytes[i] = byteChars.charCodeAt(i);
+    const blob = new Blob([bytes], { type: d.mimeType || 'application/octet-stream' });
+    const blobUrl = URL.createObjectURL(blob);
+    if (w.closed) { URL.revokeObjectURL(blobUrl); return; }
+    if ((d.mimeType || '').includes('pdf')) {
+      w.document.body.innerHTML = '';
+      w.document.body.style.margin = '0';
+      const iframe = w.document.createElement('iframe');
+      iframe.src = blobUrl;
+      iframe.style.cssText = 'width:100vw;height:100vh;border:none';
+      w.document.body.appendChild(iframe);
+    } else {
+      w.document.body.innerHTML = '';
+      w.document.body.style.cssText = 'margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh';
+      const img = w.document.createElement('img');
+      img.src = blobUrl;
+      img.style.cssText = 'max-width:100%;max-height:100vh';
+      w.document.body.appendChild(img);
+    }
+  } catch (e) {
+    if (!w.closed) w.document.body.innerHTML = '⚠️ تعذر الاتصال. حاول مرة أخرى.';
+  }
 }
 
 function recordPayment(id) {
@@ -3845,10 +3893,10 @@ function runSearch() {
       html += `<div class="cc ${c.status}" onclick="closeModal();openCase(${c.id})" style="cursor:pointer">
         <div class="cc-body">
           <div class="cc-top">
-            <div class="cc-name">${c.name}</div>
+            <div class="cc-name">${escapeHtml(c.name)}</div>
             <span class="badge ${c.status==='active'?'ba':c.status==='pending'?'bp':c.status==='new'?'bn':'bc'}">${statusLabel(c.status)}</span>
           </div>
-          <div class="cc-meta"><span>👤 الموكل: ${c.client}${c.clientRole?' ('+c.clientRole+')':''}</span><span>⚖️ ${c.type}</span>${c.opponent?`<span>⚔️ الخصم: ${c.opponent}</span>`:''}</div>
+          <div class="cc-meta"><span>👤 الموكل: ${escapeHtml(c.client)}${c.clientRole?' ('+escapeHtml(c.clientRole)+')':''}</span><span>⚖️ ${escapeHtml(c.type)}</span>${c.opponent?`<span>⚔️ الخصم: ${escapeHtml(c.opponent)}</span>`:''}</div>
           <div class="cc-bot"><div class="cc-fee">${c.totalFee.toLocaleString()} ج${due>0?` · <span style="color:var(--err);font-size:12px;">متبقي ${due.toLocaleString()}</span>`:''}</div></div>
         </div>
       </div>`;
@@ -3933,27 +3981,39 @@ async function adminResetLawyerPassword() {
   }
 }
 
+// 🔐 بند #6 من الأمان: تعقيم أي نص مصدره بيانات مستخدمين قبل حقنه في الصفحة
+// (innerHTML)، عشان نمنع XSS — لو محامٍ أو عميل حط كود HTML/JS جوه اسمه أو
+// أي حقل نصي (حتى بالغلط)، النص ده يتعرض كـ"نص عادي" بس، مش ينفّذ كـ كود.
+function escapeHtml(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function buildAdminStatsHTML(d) {
   const planLabels = { trial:'تجريبي', basic:'باقة ابتدائي', pro:'باقة استئناف', elite:'باقة نقض' };
   const planRows = Object.entries(d.planCounts||{}).map(([k,v]) => `
     <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:13px">
-      <span>${planLabels[k]||k}</span><span style="font-weight:700;color:var(--gold)">${v}</span>
+      <span>${escapeHtml(planLabels[k]||k)}</span><span style="font-weight:700;color:var(--gold)">${escapeHtml(v)}</span>
     </div>`).join('');
 
   const statusRows = Object.entries(d.casesByStatus||{}).map(([k,v]) => `
     <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:13px">
-      <span>${k}</span><span style="font-weight:700;color:var(--gold)">${v}</span>
+      <span>${escapeHtml(k)}</span><span style="font-weight:700;color:var(--gold)">${escapeHtml(v)}</span>
     </div>`).join('');
 
   const recentRows = (d.recentSignups||[]).map(r => `
     <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06)">
       <div>
-        <div style="font-size:13px;font-weight:700">${r.name||'—'}</div>
-        <div style="font-size:11px;color:var(--tm)">${r.phone}</div>
+        <div style="font-size:13px;font-weight:700">${escapeHtml(r.name||'—')}</div>
+        <div style="font-size:11px;color:var(--tm)">${escapeHtml(r.phone)}</div>
       </div>
       <div style="text-align:left">
-        <div style="font-size:11px;color:var(--gold)">${planLabels[r.plan]||r.plan}</div>
-        <div style="font-size:10px;color:var(--td)">${r.date}</div>
+        <div style="font-size:11px;color:var(--gold)">${escapeHtml(planLabels[r.plan]||r.plan)}</div>
+        <div style="font-size:10px;color:var(--td)">${escapeHtml(r.date)}</div>
       </div>
     </div>`).join('') || '<div style="font-size:12px;color:var(--td);text-align:center;padding:8px 0">لا يوجد</div>';
 
@@ -4735,9 +4795,9 @@ function printFullBackup() {
   const casesRows = store.cases.map(c => {
     const due = (c.totalFee||0) - (c.paid||0);
     return `<tr>
-      <td><strong>${c.name}</strong></td>
-      <td>${c.client}${c.clientRole?' ('+c.clientRole+')':''}</td>
-      <td>${c.opponent?c.opponent+(c.opponentRole?' ('+c.opponentRole+')':''):'—'}</td>
+      <td><strong>${escapeHtml(c.name)}</strong></td>
+      <td>${escapeHtml(c.client)}${c.clientRole?' ('+escapeHtml(c.clientRole)+')':''}</td>
+      <td>${c.opponent?escapeHtml(c.opponent)+(c.opponentRole?' ('+escapeHtml(c.opponentRole)+')':''):'—'}</td>
       <td>${c.type}</td>
       <td><span class="badge badge-${c.status}">${statusLabel(c.status)}</span></td>
       <td>${c.court||'—'}</td>
@@ -4834,8 +4894,8 @@ function printAll() {
     const due = c.totalFee - c.paid;
     const upSess = c.sessions.filter(s=>s.status==='upcoming').sort((a,b)=>a.date.localeCompare(b.date));
     return `<tr>
-      <td>${c.client}${c.clientRole?' ('+c.clientRole+')':''}</td>
-      <td>${c.opponent?c.opponent+(c.opponentRole?' ('+c.opponentRole+')':''):'—'}</td>
+      <td>${escapeHtml(c.client)}${c.clientRole?' ('+escapeHtml(c.clientRole)+')':''}</td>
+      <td>${c.opponent?escapeHtml(c.opponent)+(c.opponentRole?' ('+escapeHtml(c.opponentRole)+')':''):'—'}</td>
       <td>${c.type}</td>
       <td>${statusLabel(c.status)}</td>
       <td>${c.court||'—'}</td>
@@ -4868,7 +4928,7 @@ function printFinance() {
     const due = c.totalFee - c.paid;
     const pct = c.totalFee ? Math.round(c.paid/c.totalFee*100) : 0;
     return `<tr>
-      <td>${c.name}</td><td>${c.client}</td><td>${c.type}</td>
+      <td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.client)}</td><td>${escapeHtml(c.type)}</td>
       <td style="text-align:left">${c.totalFee.toLocaleString()} ج</td>
       <td style="text-align:left;color:#27ae60">${c.paid.toLocaleString()} ج</td>
       <td style="text-align:left;color:${due>0?'#c0392b':'#27ae60'}">${due>0?due.toLocaleString()+' ج':'✓ مكتمل'}</td>
