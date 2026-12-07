@@ -695,6 +695,11 @@ async function syncAiChatsFromServer() {
     if (data && data.success && data.chats) {
       store.legalChats = Object.assign({}, data.chats, store.legalChats || {});
       save();
+      // لو الباحث القانوني مفتوح فعلاً وقت ما المزامنة خلصت، حدّث المحادثة المعروضة
+      if (document.getElementById('chat-msgs')) {
+        aiChatHistory = legalChatsStore()[currentLegalCaseId || 'general'] || [];
+        renderChatMsgs();
+      }
     }
   } catch(e) { /* مش حرج — المحادثة المحلية تفضل شغالة لحد ما ينجح المزامنة لاحقًا */ }
 }
@@ -803,7 +808,8 @@ function safeSet(key, value) {
 let store = {
   profile: JSON.parse(safeGet('qd_profile', 'null')),
   cases: JSON.parse(safeGet('qd_cases', '[]')),
-  subscription: JSON.parse(safeGet('qd_subscription', 'null'))
+  subscription: JSON.parse(safeGet('qd_subscription', 'null')),
+  legalChats: JSON.parse(safeGet('qd_legalChats', '{}'))
 };
 // ─── مسح بيانات التسجيل فقط (القضايا محفوظة) ──────────────
 if (store.profile && !store.profile._v6) {
@@ -817,6 +823,7 @@ function save() {
   safeSet('qd_profile', JSON.stringify(store.profile));
   safeSet('qd_cases', JSON.stringify(store.cases));
   safeSet('qd_subscription', JSON.stringify(store.subscription));
+  safeSet('qd_legalChats', JSON.stringify(store.legalChats || {}));
 }
 
 // ─── الباقات وحدود الاستخدام ───────────────────────────────
@@ -1757,17 +1764,22 @@ function showAIAssistant(caseId) {
   const chats = legalChatsStore();
   aiChatHistory = chats[currentLegalCaseId || 'general'] || [];
   const remaining = isAdminAccount() ? '∞' : remainingLegalQuota();
-  const caseOptions = `<option value="">💬 محادثة عامة (بدون قضية محددة)</option>` +
-    store.cases.map(c => `<option value="${c.id}" ${c.id===currentLegalCaseId?'selected':''}>${c.name.replace(/</g,'&lt;')}</option>`).join('');
   const currentCase = store.cases.find(c=>c.id===currentLegalCaseId);
   const attHTML = currentCase && currentCase.attachments && currentCase.attachments.length
-    ? `<div style="font-size:11px;color:var(--tm);margin-bottom:8px">📎 مستندات القضية المتاحة للمساعد: ${currentCase.attachments.map(a=>a.name).join('، ')}</div>` : '';
+    ? `<div style="font-size:11px;color:var(--tm);margin-bottom:8px">📎 مستندات القضية المتاحة للمساعد: ${escapeHtml(currentCase.attachments.map(a=>a.name).join('، '))}</div>` : '';
+
+  // 📋 سايد بار المحادثات: "عامة" + كل قضية فيها محادثة محفوظة فعليًا، تقدر
+  // تدوس على أي واحدة فيهم تتنقل عليها فورًا (زي قايمة محادثات ChatGPT تقريبًا)
+  const chatList = [{ id: '', label: '💬 محادثة عامة' }]
+    .concat(store.cases.filter(c => (chats[c.id] || []).length > 0).map(c => ({ id: c.id, label: c.name })));
+  const sidebarHTML = `<div style="display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:10px;border-bottom:1px solid var(--br)">
+    ${chatList.map(x => `<button onclick="switchLegalChatCase('${x.id}')" style="flex:0 0 auto;white-space:nowrap;padding:6px 12px;border-radius:20px;font-size:12px;cursor:pointer;border:1px solid ${x.id===currentLegalCaseId?'var(--gold)':'var(--br)'};background:${x.id===currentLegalCaseId?'var(--gold)':'var(--bg3)'};color:${x.id===currentLegalCaseId?'#1a1300':'var(--tm)'};font-weight:${x.id===currentLegalCaseId?'700':'400'}">${escapeHtml(x.label)}</button>`).join('')}
+    <button onclick="showCaseListForNewChat()" title="ابدأ محادثة مرتبطة بقضية تانية" style="flex:0 0 auto;padding:6px 12px;border-radius:20px;font-size:12px;cursor:pointer;border:1px dashed var(--br);background:transparent;color:var(--tm)">+ قضية تانية</button>
+  </div>`;
 
   mset(`<div class="mh"></div><h2>⚖️ المساعد القانوني الذكي</h2>
     <div style="font-size:11px;color:var(--gold);margin-bottom:10px">رصيدك المتبقي ${store.subscription.plan==='trial'?'خلال التجربة':'هذا الأسبوع'}: ${remaining} سؤال</div>
-    <div class="fg" style="margin-bottom:10px"><label>اربط المحادثة بقضية (اختياري)</label>
-      <select id="chat-case-select" onchange="switchLegalChatCase(this.value)">${caseOptions}</select>
-    </div>
+    ${sidebarHTML}
     ${attHTML}
     <div class="chat-wrap">
       <div class="chat-msgs" id="chat-msgs"></div>
@@ -1785,6 +1797,18 @@ function showAIAssistant(caseId) {
 
 function switchLegalChatCase(caseId) {
   showAIAssistant(caseId);
+}
+
+// لما يدوس على "+ قضية تانية" في سايد بار المحادثات — بيختار قضية لسه مفيهاش محادثة
+function showCaseListForNewChat() {
+  const chats = legalChatsStore();
+  const avail = store.cases.filter(c => !(chats[c.id] || []).length);
+  if (!avail.length) { alert('كل قضاياك عندها محادثة بالفعل، تقدر تختارها من القايمة فوق.'); return; }
+  const listText = avail.map((c,i)=>`${i+1}. ${c.name}`).join('\n');
+  const choice = prompt(`اختار رقم القضية اللي عايز تبدأ معاها محادثة جديدة:\n${listText}`);
+  const idx = parseInt(choice, 10) - 1;
+  if (isNaN(idx) || !avail[idx]) return;
+  switchLegalChatCase(avail[idx].id);
 }
 
 // 📄 المستند اللي اتحط في الذاكرة عشان المساعد "يقراه" فعليًا في نفس الجلسة
